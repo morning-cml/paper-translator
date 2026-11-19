@@ -9,7 +9,7 @@ from .document_translation import (CancelCB, CancelledError, ProgressCB,
                                    TranslationRun, build_doc_glossary,
                                    check_connection, make_translator, service_label)
 from .glossary import Glossary
-from .paths import atomic_output, free_output_sibling, is_frozen, resource_dir
+from .paths import atomic_output, free_output_sibling, is_frozen, workspace_root
 from .pdf_parser import parse_pdf
 from .pdf_writer import build_output
 from .translator import BaseTranslator, TranslatorError
@@ -216,8 +216,8 @@ def default_output_path(input_path: str, mode: str, outdir: str = "", *,
     """工作区原文映射到译文目录，其余文件默认写到原文同目录。"""
     source = Path(input_path)
     base = Path(outdir) if outdir else source.parent
-    if not outdir and not is_frozen():
-        documents = resource_dir().parent / "文档"
+    if not outdir and (workspace := workspace_root()) is not None:
+        documents = workspace / "文档"
         source_root = (documents / "原文").resolve()
         resolved = source.resolve()
         if resolved.is_relative_to(source_root):

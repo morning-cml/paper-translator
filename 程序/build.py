@@ -3,6 +3,7 @@
 用法（在 程序/ 目录下）：
     py build.py                     # 完整版（含 OCR），输出到 release/v1.0.0-full/
     py build.py --profile lite      # 精简版（无 OCR，体积小很多）
+    py build.py --onefile           # Windows 单文件 EXE，输出到 成品/Windows/
     py build.py --set-version 1.1.0 # 改版本号后再构建
     py build.py --zip               # 额外打包成 zip 便于分发
     py build.py --overwrite         # 重建同一版本（旧产物在构建成功后删除）
@@ -57,12 +58,14 @@ import sys
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from src.version import (APP_NAME, APP_NAME_EN, COPYRIGHT,  # noqa: E402
                          HOMEPAGE, PUBLISHER, __version__)
+from src.paths import WINDOWS_PRODUCT_DIR  # noqa: E402
 
 # zip 文件名必须纯 ASCII：GitHub Releases 上传时会把非 ASCII 字符剥掉，
 # "论文翻译工具-v1.2.0-full.zip" 到了发布页会剩下 "-v1.2.0-full.zip"，
@@ -107,7 +110,7 @@ OCR_MODULES = ["rapidocr_onnxruntime", "onnxruntime", "cv2"]
 # 是被版面模型那条路径捎带进去的），而招牌功能"扫描版 OCR"其实用不了。
 OCR_COLLECT = ["rapidocr_onnxruntime"]
 HIDDEN_IMPORTS = [
-    "pdfplumber", "reportlab", "pypdf", "requests", "fitz", "docx",
+    "pdfplumber", "reportlab", "pypdf", "requests", "fitz", "docx", "pptx",
     "webview", "tkinter", "tkinter.filedialog",
 ]
 
@@ -187,11 +190,11 @@ def make_icon(out: Path) -> Path | None:
         if not m:
             return None
         svg = urllib.parse.unquote(m.group(1))
-        tmp_svg = BUILD_DIR / "icon.svg"
+        tmp_svg = out.with_name("icon.svg")
         tmp_svg.parent.mkdir(parents=True, exist_ok=True)
         tmp_svg.write_text(svg, encoding="utf-8")
         doc = fitz.open(str(tmp_svg))
-        png = BUILD_DIR / "icon.png"
+        png = out.with_name("icon.png")
         doc[0].get_pixmap(matrix=fitz.Matrix(16, 16), alpha=True).save(str(png))
         doc.close()
         img = Image.open(png).convert("RGBA")
@@ -216,15 +219,15 @@ def make_icns(out: Path) -> "Path | None":
         if not m:
             return None
         svg = urllib.parse.unquote(m.group(1))
-        tmp_svg = BUILD_DIR / "icon.svg"
+        tmp_svg = out.with_name("icon.svg")
         tmp_svg.parent.mkdir(parents=True, exist_ok=True)
         tmp_svg.write_text(svg, encoding="utf-8")
         doc = fitz.open(str(tmp_svg))
-        png = BUILD_DIR / "icon_1024.png"
+        png = out.with_name("icon_1024.png")
         doc[0].get_pixmap(matrix=fitz.Matrix(16, 16), alpha=True).save(str(png))
         doc.close()
         base = Image.open(png).convert("RGBA")
-        iconset = BUILD_DIR / "icon.iconset"
+        iconset = out.with_name("icon.iconset")
         if iconset.exists():
             shutil.rmtree(iconset)
         iconset.mkdir(parents=True)
@@ -272,6 +275,134 @@ def make_version_file(path: Path, version: str) -> Path:
 # 构建
 # ---------------------------------------------------------------------------
 
+def _build_binary(profile: str, work_dir: Path, dist_dir: Path, *,
+                  onefile: bool = False) -> Path:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "version": version, "profile": profile, "commit": git_commit(),
+        "built_at": datetime.now(timezone.utc).astimezone().isoformat(),
+        "python": sys.version.split()[0], "platform": PLATFORM_TAG,
+        "layout": "onefile" if onefile else "onedir",
+        "dirty_worktree": git_dirty(),
+    }
+    build_info = work_dir / "build_info.json"
+    build_info.write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    if meta["dirty_worktree"]:
+        log("[!] 工作区有未提交改动——发布版建议先提交，便于追溯来源")
+
+    # 图标与版本信息按平台生成：Windows 用 .ico + VERSIONINFO；mac 用 .icns + bundle id
+    if IS_MAC:
+        icon = make_icns(work_dir / "app.icns")
+        verfile = None
+    else:
+        icon = make_icon(work_dir / "app.ico")
+        verfile = make_version_file(work_dir / "version_info.txt", version)
+
+    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+           "--name", APP_NAME, "--windowed",
+           "--distpath", str(dist_dir), "--workpath", str(work_dir),
+           "--specpath", str(work_dir)]
+    if onefile:
+        cmd += ["--onefile"]
+    if verfile:
+        cmd += ["--version-file", str(verfile)]
+    if IS_MAC:
+        cmd += ["--osx-bundle-identifier", "com.morning-cml.paper-translator"]
+    if icon:
+        cmd += ["--icon", str(icon)]
+    for src, dst in DATA_ITEMS:
+        p = ROOT / src
+        if p.exists():
+            cmd += ["--add-data", f"{p}{os.pathsep}{dst}"]
+    cmd += ["--add-data",
+            f"{work_dir / 'build_info.json'}{os.pathsep}."]
+    if onefile:
+        for src, _ in DOC_ITEMS:
+            if src.is_file():
+                cmd += ["--add-data", f"{src}{os.pathsep}licenses"]
+    for mod in HIDDEN_IMPORTS:
+        cmd += ["--hidden-import", mod]
+    if profile == "lite":
+        for mod in OCR_MODULES:
+            cmd += ["--exclude-module", mod]
+    else:
+        for mod in OCR_COLLECT:
+            cmd += ["--collect-all", mod]
+    cmd += ["--exclude-module", "pytest", "--exclude-module", "matplotlib"]
+    cmd.append(str(ENTRY))
+
+    log(f"开始打包（profile={profile}，平台={PLATFORM_TAG}，PyInstaller）……")
+    env = {**os.environ, "PYINSTALLER_CONFIG_DIR": str(work_dir / "pyinstaller-cache")}
+    run(cmd, env=env)
+    return build_info
+
+
+def _verify_onefile(exe: Path, profile: str) -> None:
+    from PyInstaller.archive.readers import CArchiveReader
+
+    archive = CArchiveReader(str(exe))
+    files = {name.replace("\\", "/") for name in archive.toc}
+    required = {
+        "web/index.html", "web/js/app.js", "glossary/cs_terms.csv",
+        "fonts/NotoSerifSC-Regular.ttf", "fonts/NotoSansSC-Bold.ttf",
+        "build_info.json", "licenses/LICENSE", "licenses/NOTICE.md",
+    }
+    if missing := sorted(required - files):
+        raise SystemExit(f"单文件 EXE 缺少资源：{'、'.join(missing)}")
+    if "config.json" in files or any(name.startswith("data/") for name in files):
+        raise SystemExit("单文件 EXE 含有本地配置或私有数据。")
+    models = [name for name in files
+              if name.startswith("rapidocr_onnxruntime/") and name.endswith(".onnx")]
+    if (profile == "full" and len(models) < 2) or (profile == "lite" and models):
+        raise SystemExit(f"单文件 EXE 的 OCR 模型与 {profile} 不匹配。")
+    log(f"单文件资源检查通过（OCR 模型 {len(models)} 个）")
+
+
+def build_onefile(profile: str, do_zip: bool, sign_cmd: str | None,
+                  overwrite: bool = False) -> Path:
+    """先打包和检查，再将可执行文件及资料放入工作区的成品目录。"""
+    if not IS_WIN:
+        raise SystemExit("单文件 Windows EXE 需要在 Windows 上构建。")
+    product = ROOT.parent / WINDOWS_PRODUCT_DIR
+    exe = product / f"{APP_NAME}.exe"
+    if exe.exists() and not overwrite:
+        raise SystemExit(f"{exe} 已存在。需要重建时请使用 --overwrite。")
+
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="windows-onefile-", dir=BUILD_DIR) as directory:
+        scratch = Path(directory)
+        output = scratch / "output"
+        info = _build_binary(profile, scratch / "work", output, onefile=True)
+        built_exe = output / exe.name
+        _verify_onefile(built_exe, profile)
+        if sign_cmd:
+            run(sign_cmd.split() + [str(built_exe)])
+
+        docs = output / "资料"
+        docs.mkdir()
+        for source, name in DOC_ITEMS:
+            shutil.copy2(source, docs / name)
+        shutil.copy2(info, docs / "build_info.json")
+        if do_zip:
+            files = [built_exe, *sorted(docs.iterdir())]
+            zip_name = f"{ZIP_SLUG}-v{__version__}-{profile}-win-onefile.zip"
+            with zipfile.ZipFile(docs / zip_name, "w") as archive:
+                for file in files:
+                    archive.write(file, file.relative_to(output))
+        write_checksums(output)
+
+        product.mkdir(parents=True, exist_ok=True)
+        # 先发布可执行文件。若旧程序还在运行，保留原有成品和校验清单。
+        os.replace(built_exe, exe)
+        (product / docs.name).mkdir(exist_ok=True)
+        for file in docs.iterdir():
+            os.replace(file, product / docs.name / file.name)
+        os.replace(output / "SHA256SUMS.txt", product / "SHA256SUMS.txt")
+    log(f"构建完成 [OK]  {exe}（{exe.stat().st_size / 1048576:.1f} MB）")
+    return exe
+
+
 def build(profile: str, do_zip: bool, sign_cmd: str | None,
           obfuscate: bool, overwrite: bool = False,
           keep_old: bool = False) -> Path:
@@ -302,60 +433,13 @@ def build(profile: str, do_zip: bool, sign_cmd: str | None,
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    meta = {
-        "version": version, "profile": profile, "commit": git_commit(),
-        "built_at": datetime.now(timezone.utc).astimezone().isoformat(),
-        "python": sys.version.split()[0],
-        "dirty_worktree": git_dirty(),
-    }
-    (BUILD_DIR / "build_info.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    if meta["dirty_worktree"]:
-        log("[!] 工作区有未提交改动——发布版建议先提交，便于追溯来源")
-
     if obfuscate:
         log("[!] --obfuscate 已请求，但当前许可证为 AGPL-3.0：分发必须附源码，"
             "混淆无实际意义且可能违反许可。已跳过。")
 
-    # 图标与版本信息按平台生成：Windows 用 .ico + VERSIONINFO；mac 用 .icns + bundle id
-    if IS_MAC:
-        icon = make_icns(BUILD_DIR / "app.icns")
-        verfile = None
-    else:
-        icon = make_icon(BUILD_DIR / "app.ico")
-        verfile = make_version_file(BUILD_DIR / "version_info.txt", version)
-
     # mac 的 .app 先落在中间目录，稍后连同文档一起归置到 out_root/APP_NAME/
-    distpath = str(BUILD_DIR / "dist") if IS_MAC else str(out_root)
-    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
-           "--name", APP_NAME, "--windowed",
-           "--distpath", distpath, "--workpath", str(BUILD_DIR),
-           "--specpath", str(BUILD_DIR)]
-    if verfile:
-        cmd += ["--version-file", str(verfile)]
-    if IS_MAC:
-        cmd += ["--osx-bundle-identifier", "com.morning-cml.paper-translator"]
-    if icon:
-        cmd += ["--icon", str(icon)]
-    for src, dst in DATA_ITEMS:
-        p = ROOT / src
-        if p.exists():
-            cmd += ["--add-data", f"{p}{os.pathsep}{dst}"]
-    cmd += ["--add-data",
-            f"{BUILD_DIR / 'build_info.json'}{os.pathsep}."]
-    for mod in HIDDEN_IMPORTS:
-        cmd += ["--hidden-import", mod]
-    if profile == "lite":
-        for mod in OCR_MODULES:
-            cmd += ["--exclude-module", mod]
-    else:
-        for mod in OCR_COLLECT:
-            cmd += ["--collect-all", mod]
-    cmd += ["--exclude-module", "pytest", "--exclude-module", "matplotlib"]
-    cmd.append(str(ENTRY))
-
-    log(f"开始打包（profile={profile}，平台={PLATFORM_TAG}，PyInstaller）……")
-    run(cmd)
+    distpath = BUILD_DIR / "dist" if IS_MAC else out_root
+    build_info = _build_binary(profile, BUILD_DIR, distpath)
 
     # mac：把 PyInstaller 产出的 .app 归置到 out_root/APP_NAME/（与文档同放，便于分发）
     if IS_MAC:
@@ -404,7 +488,7 @@ def build(profile: str, do_zip: bool, sign_cmd: str | None,
     elif sign_cmd and IS_MAC:
         log("[i] mac 代码签名/公证（codesign + notarytool）属层三，本脚本暂未内置，已跳过 --sign。")
 
-    shutil.copy2(BUILD_DIR / "build_info.json", out_root / "build_info.json")
+    shutil.copy2(build_info, out_root / "build_info.json")
 
     if do_zip:
         if IS_MAC:
@@ -669,6 +753,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=f"{APP_NAME} 打包工具")
     ap.add_argument("--profile", choices=["full", "lite"], default="full",
                     help="full=含扫描版 OCR；lite=不含（体积小很多）")
+    ap.add_argument("--onefile", action="store_true",
+                    help="生成可单独运行的 Windows EXE，放在 成品/Windows")
     ap.add_argument("--zip", action="store_true", help="额外打包 zip")
     ap.add_argument("--set-version", metavar="X.Y.Z", help="更新版本号后再构建")
     ap.add_argument("--sign", metavar="CMD",
@@ -692,6 +778,8 @@ def main() -> int:
                 shutil.rmtree(d)
                 log(f"已删除 {d.name}/")
         return 0
+    if args.onefile and not IS_WIN:
+        ap.error("--onefile 需要 Windows")
     if args.set_version:
         set_version(args.set_version)
         import importlib
@@ -704,6 +792,10 @@ def main() -> int:
         import PyInstaller  # noqa: F401
     except ImportError:
         sys.exit("缺少打包组件，请先运行：py -m pip install pyinstaller")
+
+    if args.onefile:
+        build_onefile(args.profile, args.zip, args.sign, args.overwrite)
+        return 0
 
     out = build(args.profile, args.zip, args.sign, args.obfuscate,
                 args.overwrite, args.keep_old)

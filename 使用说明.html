@@ -54,7 +54,8 @@ DeepSeek，也可用本地免费模型）。</p>
 满意后改回 0 翻整篇——已试译的部分有缓存，<b>不会重复收费</b>。</div>
 
 <h2>二、翻译好的文件在哪？</h2>
-<p>源码工作区里，<b>文档/原文/</b> 下的文件默认译到 <b>文档/译文/</b>，保留相同的子文件夹。
+<p>在项目里使用源码启动器或 <b>成品/Windows/论文翻译工具.exe</b> 时，
+<b>文档/原文/</b> 下的文件默认译到 <b>文档/译文/</b>，保留相同的子文件夹。
 其他文件默认在原文件同目录生成译文。界面也可以指定输出文件夹。</p>
 <table>
 <tr><th>输出模式</th><th>生成文件名</th><th>适合什么时候用</th></tr>
@@ -155,6 +156,7 @@ console.volcengine.com/ark 申请，模型需先在控制台开通）、<b>OpenA
 <h2>七、文件夹里都是什么？哪些能删？</h2>
 <table>
 <tr><th>位置</th><th>是什么</th><th>能删吗</th></tr>
+<tr><td><span class="path">成品\Windows\论文翻译工具.exe</span></td><td>Windows 单文件版，双击启动</td><td>可从源码重新构建</td></tr>
 <tr><td><span class="path">启动论文翻译.bat</span></td><td>Windows 源码入口，双击启动</td><td><b>别删</b></td></tr>
 <tr><td><span class="path">使用说明.html</span></td><td>本说明</td><td>可删</td></tr>
 <tr><td><span class="path">程序\</span></td><td>程序本体（代码、配置、术语库、模型）</td><td><b>别删、别改名</b></td></tr>
@@ -165,6 +167,7 @@ console.volcengine.com/ark 申请，模型需先在控制台开通）、<b>OpenA
 <tr><td><span class="path">程序\data\selftest_out\</span></td><td>自测输出的对比图</td><td>可删</td></tr>
 <tr><td><span class="path">程序\docs\</span></td><td>开发文档（交接说明、任务清单）</td><td>建议保留</td></tr>
 </table>
+<p>将单文件 EXE 复制到项目外使用时，设置和缓存默认保存在 EXE 同级的 <code>data</code> 文件夹里。</p>
 
 <h2>八、附录：命令行用法（可选，给会用命令行的人）</h2>
 <p>在 <span class="path">程序</span> 文件夹打开终端：</p>

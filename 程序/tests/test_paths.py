@@ -1,11 +1,13 @@
 """原子写出与临时残留清理（防"中途失败留下半截损坏产物 / 垃圾文件"），
 以及程序改名后的用户数据目录迁移（防"老用户 Key 与付费缓存失联"）。"""
+import sys
 from pathlib import Path
 
 import pytest
 
 from src import paths
 from src.paths import OutputError, _adopt_legacy_dir, atomic_output, sweep_temp
+from src.pipeline import default_output_path
 
 
 def test_atomic_output_success_replaces_and_leaves_no_part(tmp_path):
@@ -69,6 +71,33 @@ def test_source_user_data_prefers_current_location_with_per_file_fallback(tmp_pa
     new_config = tmp_path / "data" / "config.json"
     new_config.touch()
     assert paths.user_path("config.json") == new_config
+
+
+@pytest.mark.parametrize("inside_workspace", [True, False])
+def test_single_file_workspace_and_portable_data(tmp_path, monkeypatch, inside_workspace):
+    program = tmp_path / "程序"
+    program.mkdir()
+    (program / "config.example.json").touch()
+    documents = tmp_path / "文档"
+    documents.mkdir()
+    (documents / "README.md").touch()
+    executable_dir = (tmp_path / paths.WINDOWS_PRODUCT_DIR
+                      if inside_workspace else tmp_path / "standalone")
+    executable_dir.mkdir(parents=True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "executable", str(executable_dir / "论文翻译工具.exe"))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "extracted"), raising=False)
+    monkeypatch.setattr(paths, "_user_dir_cache", None)
+
+    assert paths.resource_dir() == tmp_path / "extracted"
+    assert paths.workspace_root() == (tmp_path if inside_workspace else None)
+    assert paths.user_dir() == (program if inside_workspace else executable_dir) / "data"
+
+    source = documents / "原文" / "paper.pdf"
+    target_dir = documents / ("译文" if inside_workspace else "原文")
+    assert default_output_path(str(source), "translated") == target_dir / "paper_translation.pdf"
+
 
 def test_atomic_output_locked_target_falls_back_to_free_name(tmp_path):
     """最终名无法覆盖（这里用"已是目录"模拟被占用）→ 换个名保住成果。"""

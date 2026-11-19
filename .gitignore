@@ -3,6 +3,10 @@
 /文档/*
 !/文档/README.md
 
+# Windows 本地成品
+/成品/*
+!/成品/README.md
+
 # ── 工具/环境 ──
 __pycache__/
 *.pyc

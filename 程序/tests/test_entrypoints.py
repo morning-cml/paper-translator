@@ -46,8 +46,7 @@ def test_cli_rejects_invalid_paths_before_network(tmp_path, monkeypatch, name, s
 
 
 def test_workspace_default_output_keeps_subdirectories(tmp_path, monkeypatch):
-    program = tmp_path / "程序"
-    monkeypatch.setattr(pipeline, "resource_dir", lambda: program)
+    monkeypatch.setattr(pipeline, "workspace_root", lambda: tmp_path)
     source = tmp_path / "文档" / "原文" / "机器学习" / "paper.PDF"
     output = tmp_path / "文档" / "译文" / "机器学习" / "paper_translation_updown.pdf"
     outside = tmp_path / "elsewhere" / "paper.pdf"

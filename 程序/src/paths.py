@@ -8,8 +8,8 @@
 
 * **用户数据目录**（可写，跨版本保留）：config.json（含 API Key）、翻译缓存、
   版面模型、用户字体
-  - 源码运行 → `程序/`下的 data/（兼容旧路径）
-  - 打包运行 → exe 同级的 `data/`（便携优先）；若该处不可写（如装在
+  - 源码运行和工作区内的 Windows 单文件版 → `程序/data/`
+  - 其他打包运行 → exe 同级的 `data/`（便携优先）；若该处不可写（如装在
     Program Files、或 macOS 的 .app 包内），退回各平台用户目录下的
     `论文翻译工具/`（Win=%APPDATA%、mac=~/Library/Application Support、
     Linux=~/.local/share）
@@ -31,6 +31,7 @@ from typing import Optional
 # 这个是老用户硬盘上已经存在的目录名——两者绑死的话，将来再改一次名就会
 # 又一次悄悄丢掉所有人的 Key 和缓存。改这里必须同时加一条迁移（见下）。
 APP_NAME = "论文翻译工具"
+WINDOWS_PRODUCT_DIR = Path("成品", "Windows")
 _LEGACY_APP_NAMES = ("PDF翻译工具",)   # v1.1.0 及更早
 _SOURCE_USER_ITEMS = {"config.json", "cache", "models", "error.log", "selftest_out"}
 
@@ -44,6 +45,19 @@ def resource_dir() -> Path:
     if is_frozen():
         return Path(sys._MEIPASS)          # type: ignore[attr-defined]
     return Path(__file__).resolve().parent.parent
+
+
+def workspace_root() -> Path | None:
+    """源码和放在成品目录里的单文件版共用同一个工作区。"""
+    if not is_frozen():
+        return resource_dir().parent
+    executable_dir = Path(sys.executable).resolve().parent
+    root = executable_dir.parent.parent
+    if sys.platform == "win32" and executable_dir == root / WINDOWS_PRODUCT_DIR:
+        if ((root / "程序" / "config.example.json").is_file()
+                and (root / "文档" / "README.md").is_file()):
+            return root
+    return None
 
 
 def _writable(p: Path) -> bool:
@@ -107,6 +121,13 @@ def user_dir() -> Path:
     if not is_frozen():
         _user_dir_cache = resource_dir() / "data"
         return _user_dir_cache
+
+    workspace = workspace_root()
+    if workspace is not None:
+        shared = workspace / "程序" / "data"
+        if _writable(shared):
+            _user_dir_cache = shared
+            return shared
 
     portable = Path(sys.executable).resolve().parent / "data"
     if _writable(portable):
