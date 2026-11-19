@@ -278,6 +278,7 @@ def make_version_file(path: Path, version: str) -> Path:
 def _build_binary(profile: str, work_dir: Path, dist_dir: Path, *,
                   onefile: bool = False) -> Path:
     work_dir.mkdir(parents=True, exist_ok=True)
+    version = __version__
     meta = {
         "version": version, "profile": profile, "commit": git_commit(),
         "built_at": datetime.now(timezone.utc).astimezone().isoformat(),
