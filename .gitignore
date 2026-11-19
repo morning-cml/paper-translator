@@ -2,7 +2,6 @@
 /*.pdf
 
 # ── 工具/环境 ──
-.claude/
 __pycache__/
 *.pyc
 .pytest_cache/
