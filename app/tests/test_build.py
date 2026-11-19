@@ -9,6 +9,7 @@ import build
 def test_windows_build_binary_sets_version_and_packaging_mode(tmp_path, monkeypatch, onefile):
     calls = []
     monkeypatch.setattr(build, "IS_MAC", False)
+    monkeypatch.setattr(build, "IS_WIN", True)
     monkeypatch.setattr(build, "PLATFORM_TAG", "win")
     monkeypatch.setattr(build, "git_commit", lambda: "test-commit")
     monkeypatch.setattr(build, "git_dirty", lambda: False)
@@ -21,4 +22,5 @@ def test_windows_build_binary_sets_version_and_packaging_mode(tmp_path, monkeypa
     assert metadata["version"] == build.__version__
     assert metadata["layout"] == ("onefile" if onefile else "onedir")
     assert ("--onefile" in calls[0]) is onefile
+    assert calls[0][calls[0].index("--name") + 1] == "paper-translator"
     assert "--collect-all" in calls[0] and "rapidocr_onnxruntime" in calls[0]

@@ -5,7 +5,7 @@ name: 测试
 on:
   push:
     branches: [main]
-    paths: ["程序/**", ".github/workflows/test.yml"]
+    paths: ["app/**", ".github/workflows/test.yml"]
   pull_request:
     branches: [main]
   workflow_dispatch: {}
@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-latest
     defaults:
       run:
-        working-directory: 程序
+        working-directory: app
     steps:
       - uses: actions/checkout@v7
 
@@ -40,5 +40,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: test-results
-          path: 程序/test-results.xml
+          path: app/test-results.xml
           if-no-files-found: ignore

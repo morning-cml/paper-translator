@@ -16,7 +16,8 @@ def find_paper(program_dir: Path = PROGRAM_DIR) -> Path | None:
         return candidate if candidate.is_file() else None
 
     workspace = program_dir.parent
-    for directory in (workspace / "文档" / "原文", workspace, program_dir):
+    for directory in (workspace / "documents" / "originals", workspace / "文档" / "原文",
+                      workspace, program_dir):
         candidate = directory / PAPER_NAME
         if candidate.is_file():
             return candidate

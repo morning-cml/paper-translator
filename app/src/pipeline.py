@@ -217,11 +217,11 @@ def default_output_path(input_path: str, mode: str, outdir: str = "", *,
     source = Path(input_path)
     base = Path(outdir) if outdir else source.parent
     if not outdir and (workspace := workspace_root()) is not None:
-        documents = workspace / "文档"
-        source_root = (documents / "原文").resolve()
+        documents = workspace / "documents"
+        source_root = (documents / "originals").resolve()
         resolved = source.resolve()
         if resolved.is_relative_to(source_root):
-            base = documents / "译文" / resolved.relative_to(source_root).parent
+            base = documents / "translations" / resolved.relative_to(source_root).parent
     ext = source.suffix.lower()
     output = base / (source.stem + output_suffix(mode, ext) + ext)
     if reserved and output.resolve() in reserved:

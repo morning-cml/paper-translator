@@ -1,11 +1,16 @@
 # ── 用户文档（不纳入版本库；这是工作区，不是产品的一部分）──
 /*.pdf
-/文档/*
-!/文档/README.md
+/documents/*
+!/documents/README.md
 
 # Windows 本地成品
-/成品/*
-!/成品/README.md
+/dist/*
+!/dist/README.md
+
+# 兼容旧检出中仍留在原位置的本地数据
+/程序/
+/文档/
+/成品/
 
 # ── 工具/环境 ──
 __pycache__/

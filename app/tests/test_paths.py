@@ -75,10 +75,10 @@ def test_source_user_data_prefers_current_location_with_per_file_fallback(tmp_pa
 
 @pytest.mark.parametrize("inside_workspace", [True, False])
 def test_single_file_workspace_and_portable_data(tmp_path, monkeypatch, inside_workspace):
-    program = tmp_path / "程序"
+    program = tmp_path / "app"
     program.mkdir()
     (program / "config.example.json").touch()
-    documents = tmp_path / "文档"
+    documents = tmp_path / "documents"
     documents.mkdir()
     (documents / "README.md").touch()
     executable_dir = (tmp_path / paths.WINDOWS_PRODUCT_DIR
@@ -94,9 +94,23 @@ def test_single_file_workspace_and_portable_data(tmp_path, monkeypatch, inside_w
     assert paths.workspace_root() == (tmp_path if inside_workspace else None)
     assert paths.user_dir() == (program if inside_workspace else executable_dir) / "data"
 
-    source = documents / "原文" / "paper.pdf"
-    target_dir = documents / ("译文" if inside_workspace else "原文")
+    source = documents / "originals" / "paper.pdf"
+    target_dir = documents / ("translations" if inside_workspace else "originals")
     assert default_output_path(str(source), "translated") == target_dir / "paper_translation.pdf"
+
+
+def test_old_workspace_config_remains_readable_after_a_git_update(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "resource_dir", lambda: tmp_path / "app")
+    monkeypatch.setattr(paths, "_user_dir_cache", None)
+    old_config = tmp_path / "程序" / "data" / "config.json"
+    old_config.parent.mkdir(parents=True)
+    old_config.touch()
+
+    assert paths.user_path("config.json") == old_config
+    new_config = tmp_path / "app" / "data" / "config.json"
+    new_config.parent.mkdir(parents=True)
+    new_config.touch()
+    assert paths.user_path("config.json") == new_config
 
 
 def test_atomic_output_locked_target_falls_back_to_free_name(tmp_path):

@@ -78,12 +78,12 @@ py samples/make_scanned.py                # 生成扫描版样张 → 回归 OCR
 Translation/
 ├─ 启动论文翻译.bat/.command       # Windows、macOS/Linux 源码入口
 ├─ 使用说明.html                   # 用户手册
-├─ 成品/
-│  └─ Windows/                    # 单文件 EXE、资料与校验清单，Git 忽略
-├─ 文档/
-│  ├─ 原文/                       # 本地论文与真实回归基准，Git 忽略
-│  └─ 译文/                       # 同层级的默认输出，Git 忽略
-└─ 程序/
+├─ dist/
+│  └─ windows/                    # 单文件 EXE、资料与校验清单，Git 忽略
+├─ documents/
+│  ├─ originals/                  # 本地论文与真实回归基准，Git 忽略
+│  └─ translations/               # 同层级的默认输出，Git 忽略
+└─ app/
    ├─ webui.py                     # 【正式界面】网页版本地服务（标准库 HTTP，仅 127.0.0.1）
    ├─ web/                         # 前端：index.html + css/js + themes/（皮肤包）
    ├─ run_gui.py + src/gui.py      # 【已冻结】tkinter 备用界面，入口 备用-经典界面.bat
@@ -115,7 +115,7 @@ Translation/
 ```bash
 py build.py                     # 完整版（含 OCR）→ release/v<版本>-full/
 py build.py --profile lite      # 精简版（无 OCR，体积小很多）
-py build.py --onefile           # Windows 单文件完整版，输出至成品/Windows
+py build.py --onefile           # Windows 单文件完整版，输出至 dist/windows
 py build.py --set-version 1.1.0 # 改版本号后再构建
 py build.py --zip               # 额外产出 zip
 py build.py --overwrite         # 重建同一版本（旧产物归档而非删除）
@@ -128,11 +128,12 @@ py build.py --clean             # 清理中间产物（只动 build/，不动 re
   交叉编译——各平台的包只能在对应平台构建；CI（`.github/workflows/release.yml`）
   已配 Windows + macOS(Apple 芯片) 打 tag 自动构建。Intel Mac 需在 Intel 机器上
   跑 `python3 build.py`。
-- **Windows 单文件版**：使用 `--onefile` 时，将 exe、SHA-256 清单和随附资料放到 `成品/Windows/`。本次构建信息在 `资料/build_info.json`，现有多文件发布包继续使用 `程序/release/`。
+- **Windows 单文件版**：使用 `--onefile` 时，将 exe、SHA-256 清单和随附资料放到 `dist/windows/`。本次构建信息在 `docs/build_info.json`，现有多文件发布包继续使用 `app/release/`。
 - **版本唯一真源**：`src/version.py`；Windows 文件属性、界面关于、
   `build_info.json` 全部读它。
 - **多版本互不干扰**：产物落在 `release/v<版本>-<profile>/`，含 exe 文件夹、
   zip、`SHA256SUMS.txt`、`build_info.json`（版本/git 提交/时间/profile）。
+  多文件发布包中的外层目录使用 `paper-translator/`。
 - **留记录，不留字节**：`release/` 下**只保留每个 profile 的最新一次构建**，
   更早的目录在新构建自检通过后自动删除（`--keep-old` 关闭）——它们动辄几百 MB，
   且都能凭台账记的来源提交重建。安全网：目标目录已存在时**默认中止**并提示改
@@ -145,7 +146,7 @@ py build.py --clean             # 清理中间产物（只动 build/，不动 re
   唯一依据。注意标了 ⚠️脏工作区 的构建当时有未提交改动，只能等价重建、不保证
   字节一致。功能差异见 `../CHANGELOG.md`。
 - **图标自动生成**：从皮肤里的原创吉祥物 SVG 渲染成多尺寸 `.ico`，无需美术资源。
-- **路径隔离**（`src/paths.py`）：打包的只读资源从 `sys._MEIPASS` 读取。工作区中的单文件版与源码版共用 `程序/data/`。
+- **路径隔离**（`src/paths.py`）：打包的只读资源从 `sys._MEIPASS` 读取。工作区中的单文件版与源码版共用 `app/data/`。
   独立运行的 exe 优先用同级 `data/`，目录不可写时退回 `%APPDATA%`。源码版兼容存放在旧位置的本地数据。
   新缓存键区分翻译端点、设置和段落相关术语。旧缓存记录保留，用旧键保存的段落再次翻译时会重新请求。
   ⚠️ 用户数据绝不能落在 `_MEIPASS`——那是临时目录，退出即删。
@@ -160,7 +161,7 @@ py build.py --clean             # 清理中间产物（只动 build/，不动 re
 
 **网页版是唯一正式界面**，新功能只加在 `web/` + `webui.py`。tkinter 版
 （`run_gui.py` + `src/gui.py`）**已冻结**为应急备胎：功能停在 2026-07-19
-（T1–T12 齐备），不再跟进新特性，入口不在顶层暴露（`程序/备用-经典界面.bat`）。
+（T1–T12 齐备），不再跟进新特性，入口不在顶层暴露（`app/备用-经典界面.bat`）。
 > 退役原因：双端并行导致同一功能写两遍，已实际引发过两端不一致的缺陷；
 > 且皮肤化与后续商业化只有网页端能承载。若确需改动 gui.py，务必同步
 > `web/js/components.js` 并跑双端 SERVICES 对照校验。
@@ -177,7 +178,7 @@ fetch、组件间经 store 通信；将来云端化只需改 `api.js` 的 BASE�
 
 - **一键自测**：双击 `自测-PyMuPDF.bat`——Mock 跑 15 页真实论文、校验页数/
   文字层、导出前后对比 PNG 到 `data/selftest_out/`。真实基准放在
-  `文档/原文/`，也可用 `PAPER_TRANSLATOR_TEST_PAPER` 指定路径。
+  `documents/originals/`，也可用 `PAPER_TRANSLATOR_TEST_PAPER` 指定路径。
 - **版面保真量化**：`py -m src.metrics 原文.pdf 译文.pdf`（只对 `translated`
   模式有意义）。给两个数：**BIoU**（原文与译文版面元素的归一化 IoU）与
   **UTB**（仍是源语言的正文块数）。用法是**纵向自比**——同一文档改动前后各跑

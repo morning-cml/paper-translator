@@ -3,12 +3,12 @@
 打包后目录结构变了，必须区分两类路径，否则程序一冻结就找不到文件：
 
 * **资源目录**（只读，随程序分发）：web 前端、默认术语库、皮肤
-  - 源码运行 → `程序/`
+  - 源码运行 → `app/`
   - 打包运行 → PyInstaller 的临时解包目录 `sys._MEIPASS`（每次启动重建）
 
 * **用户数据目录**（可写，跨版本保留）：config.json（含 API Key）、翻译缓存、
   版面模型、用户字体
-  - 源码运行和工作区内的 Windows 单文件版 → `程序/data/`
+  - 源码运行和工作区内的 Windows 单文件版 → `app/data/`
   - 其他打包运行 → exe 同级的 `data/`（便携优先）；若该处不可写（如装在
     Program Files、或 macOS 的 .app 包内），退回各平台用户目录下的
     `论文翻译工具/`（Win=%APPDATA%、mac=~/Library/Application Support、
@@ -31,7 +31,7 @@ from typing import Optional
 # 这个是老用户硬盘上已经存在的目录名——两者绑死的话，将来再改一次名就会
 # 又一次悄悄丢掉所有人的 Key 和缓存。改这里必须同时加一条迁移（见下）。
 APP_NAME = "论文翻译工具"
-WINDOWS_PRODUCT_DIR = Path("成品", "Windows")
+WINDOWS_PRODUCT_DIR = Path("dist", "windows")
 _LEGACY_APP_NAMES = ("PDF翻译工具",)   # v1.1.0 及更早
 _SOURCE_USER_ITEMS = {"config.json", "cache", "models", "error.log", "selftest_out"}
 
@@ -54,8 +54,8 @@ def workspace_root() -> Path | None:
     executable_dir = Path(sys.executable).resolve().parent
     root = executable_dir.parent.parent
     if sys.platform == "win32" and executable_dir == root / WINDOWS_PRODUCT_DIR:
-        if ((root / "程序" / "config.example.json").is_file()
-                and (root / "文档" / "README.md").is_file()):
+        if ((root / "app" / "config.example.json").is_file()
+                and (root / "documents" / "README.md").is_file()):
             return root
     return None
 
@@ -112,20 +112,23 @@ def _app_data_dir() -> Path:
 _user_dir_cache: Path | None = None
 
 
+def _workspace_app_dir() -> Path | None:
+    if not is_frozen():
+        return resource_dir()
+    workspace = workspace_root()
+    return workspace / "app" if workspace is not None else None
+
+
 def user_dir() -> Path:
     """可写的用户数据根目录（结果缓存，避免重复探测写权限）。"""
     global _user_dir_cache
     if _user_dir_cache is not None:
         return _user_dir_cache
 
-    if not is_frozen():
-        _user_dir_cache = resource_dir() / "data"
-        return _user_dir_cache
-
-    workspace = workspace_root()
-    if workspace is not None:
-        shared = workspace / "程序" / "data"
-        if _writable(shared):
+    app_dir = _workspace_app_dir()
+    if app_dir is not None:
+        shared = app_dir / "data"
+        if not is_frozen() or _writable(shared):
             _user_dir_cache = shared
             return shared
 
@@ -144,12 +147,19 @@ def resource(*parts: str) -> Path:
 
 
 def user_path(*parts: str) -> Path:
-    current = user_dir().joinpath(*parts)
-    # 单项兼容旧位置。源码升级时可继续原地使用，也可以逐项迁移到 data/。
-    if not is_frozen() and parts and parts[0] in _SOURCE_USER_ITEMS and not current.exists():
-        legacy = resource(*parts)
-        if legacy.exists():
-            return legacy
+    base = user_dir()
+    current = base.joinpath(*parts)
+    if not parts or parts[0] not in _SOURCE_USER_ITEMS or current.exists():
+        return current
+
+    # Git 更新源码时不会自动移动已经忽略的本地数据。
+    app_dir = _workspace_app_dir()
+    if app_dir is not None and base == app_dir / "data":
+        old_app = app_dir.parent / "程序"
+        for folder in (app_dir, old_app / "data", old_app):
+            legacy = folder.joinpath(*parts)
+            if legacy.exists():
+                return legacy
     return current
 
 

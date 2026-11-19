@@ -1,6 +1,6 @@
 """生成测试用 Word 文档（含标题层级、表格、页眉页脚、加粗与项目符号）。
 
-用法（在 程序/ 目录下）：python samples/make_docx_sample.py
+用法（在 app/ 目录下）：python samples/make_docx_sample.py
 输出：samples/sample_doc.docx
 """
 from __future__ import annotations

@@ -1,6 +1,6 @@
 """生成带表格的测试 PDF（用于开发/回归表格逐单元格翻译）。
 
-用法（在 程序/ 目录下）：python samples/make_table_sample.py
+用法（在 app/ 目录下）：python samples/make_table_sample.py
 输出：samples/sample_table.pdf
 """
 from __future__ import annotations

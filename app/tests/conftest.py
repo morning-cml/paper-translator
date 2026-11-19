@@ -1,6 +1,6 @@
 """pytest 公共夹具。
 
-运行：在 程序/ 目录下 `py -m pytest tests -q`
+运行：在 app/ 目录下 `py -m pytest tests -q`
 （首次需 `py -m pip install pytest`）
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from samples.fixtures import PAPER_ENV, PAPER_NAME, SAMPLE_PDF as SAMPLE, find_p
 def _isolate_user_config(tmp_path_factory):
     """让所有用例都从**纯默认配置**起步，不读开发机上的真实 config.json / 环境变量。
 
-    源码模式下 `load_config()` 会读 `程序/config.json`——你自己用软件时存下的
+    源码模式下 `load_config()` 会读 `app/config.json`——你自己用软件时存下的
     设置（如 output_mode=sidebyside、batch_size=12）会渗进断言，导致"CI 干净所以
     全绿、本机却红"的假象。把 CONFIG_PATH 指到空临时目录、清掉相关环境变量即可
     彻底隔离。需要特定配置的用例仍可显式 `load_config(output_mode=...)`。
@@ -65,7 +65,7 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         f"未找到《{PAPER_NAME}》，{n} 项测试跳过"
         f"（含解析结构不变量）。")
     terminalreporter.write_line(
-        f"放回 {ROOT.parent / '文档' / '原文'}，或设 {PAPER_ENV}=<pdf 路径>。")
+        f"放回 {ROOT.parent / 'documents' / 'originals'}，或设 {PAPER_ENV}=<pdf 路径>。")
 
 
 @pytest.fixture(scope="session")

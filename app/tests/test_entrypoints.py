@@ -47,8 +47,8 @@ def test_cli_rejects_invalid_paths_before_network(tmp_path, monkeypatch, name, s
 
 def test_workspace_default_output_keeps_subdirectories(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "workspace_root", lambda: tmp_path)
-    source = tmp_path / "文档" / "原文" / "机器学习" / "paper.PDF"
-    output = tmp_path / "文档" / "译文" / "机器学习" / "paper_translation_updown.pdf"
+    source = tmp_path / "documents" / "originals" / "machine-learning" / "paper.PDF"
+    output = tmp_path / "documents" / "translations" / "machine-learning" / "paper_translation_updown.pdf"
     outside = tmp_path / "elsewhere" / "paper.pdf"
 
     assert pipeline.default_output_path(str(source), "updown") == output
@@ -90,12 +90,12 @@ def test_web_job_keeps_outputs_and_sources_distinct(tmp_path, monkeypatch):
 
 def test_benchmark_discovery_supports_new_and_legacy_locations(tmp_path, monkeypatch):
     monkeypatch.delenv(PAPER_ENV, raising=False)
-    program = tmp_path / "程序"
+    program = tmp_path / "app"
     legacy = tmp_path / PAPER_NAME
     legacy.touch()
     assert find_paper(program) == legacy
 
-    current = tmp_path / "文档" / "原文" / PAPER_NAME
+    current = tmp_path / "documents" / "originals" / PAPER_NAME
     current.parent.mkdir(parents=True)
     current.touch()
     assert find_paper(program) == current

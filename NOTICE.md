@@ -18,7 +18,7 @@ Copyright (C) 2026 morning-cml
 
 本项目的首选回填后端 **PyMuPDF** 与可选的 **DocLayout-YOLO** 版面模型均以
 AGPL-3.0 发布。链接这些组件的衍生作品必须以兼容许可发布，因此本项目采用
-AGPL-3.0。完整的依赖许可清单见 `程序/docs/第三方许可.md`。
+AGPL-3.0。完整的依赖许可清单见 `app/docs/第三方许可.md`。
 
 ## AGPL 对使用者与二次开发者意味着什么
 
@@ -40,7 +40,7 @@ AGPL-3.0。完整的依赖许可清单见 `程序/docs/第三方许可.md`。
 
 ## 第三方组件
 
-各依赖的许可证与商用影响详见 `程序/docs/第三方许可.md`。
+各依赖的许可证与商用影响详见 `app/docs/第三方许可.md`。
 其中宽松许可组件（pdfplumber MIT、pypdf BSD、reportlab BSD、RapidOCR
 Apache 2.0、python-docx MIT、pywebview BSD 等）均允许自由商用。
 

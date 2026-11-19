@@ -1,6 +1,6 @@
 """生成测试用 PowerPoint（标题页 + 要点页 + 表格 + 演讲者备注）。
 
-用法（在 程序/ 目录下）：python samples/make_pptx_sample.py
+用法（在 app/ 目录下）：python samples/make_pptx_sample.py
 输出：samples/sample_slides.pptx
 """
 from __future__ import annotations

@@ -1,9 +1,9 @@
 """一键打包脚本（C1）。
 
-用法（在 程序/ 目录下）：
+用法（在 app/ 目录下）：
     py build.py                     # 完整版（含 OCR），输出到 release/v1.0.0-full/
     py build.py --profile lite      # 精简版（无 OCR，体积小很多）
-    py build.py --onefile           # Windows 单文件 EXE，输出到 成品/Windows/
+    py build.py --onefile           # Windows 单文件 EXE，输出到 dist/windows/
     py build.py --set-version 1.1.0 # 改版本号后再构建
     py build.py --zip               # 额外打包成 zip 便于分发
     py build.py --overwrite         # 重建同一版本（旧产物在构建成功后删除）
@@ -16,7 +16,7 @@
       RELEASES.md              ← 台账（人读），由 releases.json 渲染
       releases.json            ← 台账数据源，只增不减，纳入 git
       v1.0.0-full/
-        论文翻译工具/          ← 给用户的整个文件夹（内含 exe）
+        paper-translator/      ← 给用户的整个文件夹（内含 exe）
         paper-translator-v1.0.0-full.zip
         SHA256SUMS.txt         ← 完整性校验
         build_info.json        ← 版本/提交/时间/profile
@@ -70,7 +70,7 @@ from src.paths import WINDOWS_PRODUCT_DIR  # noqa: E402
 # zip 文件名必须纯 ASCII：GitHub Releases 上传时会把非 ASCII 字符剥掉，
 # "论文翻译工具-v1.2.0-full.zip" 到了发布页会剩下 "-v1.2.0-full.zip"，
 # 看着像坏文件（v1.0.1 真踩过这个坑）。所以走英文名派生的 ASCII slug；
-# 包内的文件夹仍叫中文名（zip 条目是 UTF-8，不受影响）。
+# 压缩包内的外层文件夹也使用同一个英文名称。
 ZIP_SLUG = APP_NAME_EN.lower().replace(" ", "-")     # → paper-translator
 
 BUILD_DIR = ROOT / "build"
@@ -301,7 +301,7 @@ def _build_binary(profile: str, work_dir: Path, dist_dir: Path, *,
         verfile = make_version_file(work_dir / "version_info.txt", version)
 
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
-           "--name", APP_NAME, "--windowed",
+           "--name", ZIP_SLUG if IS_WIN else APP_NAME, "--windowed",
            "--distpath", str(dist_dir), "--workpath", str(work_dir),
            "--specpath", str(work_dir)]
     if onefile:
@@ -375,12 +375,13 @@ def build_onefile(profile: str, do_zip: bool, sign_cmd: str | None,
         scratch = Path(directory)
         output = scratch / "output"
         info = _build_binary(profile, scratch / "work", output, onefile=True)
-        built_exe = output / exe.name
+        built_exe = output / f"{ZIP_SLUG}.exe"
         _verify_onefile(built_exe, profile)
+        built_exe = built_exe.rename(output / exe.name)
         if sign_cmd:
             run(sign_cmd.split() + [str(built_exe)])
 
-        docs = output / "资料"
+        docs = output / "docs"
         docs.mkdir()
         for source, name in DOC_ITEMS:
             shutil.copy2(source, docs / name)
@@ -410,7 +411,7 @@ def build(profile: str, do_zip: bool, sign_cmd: str | None,
     version = __version__
     # full 与 lite 是同一版本的两个产物，各自独立目录，互不覆盖
     out_root = RELEASE_DIR / f"v{version}-{profile}"
-    app_dir = out_root / APP_NAME
+    app_dir = out_root / ZIP_SLUG
 
     # 旧产物先改名暂存、等新产物自检通过才真删：中途失败不至于人财两空
     replaced: Path | None = None
@@ -438,17 +439,18 @@ def build(profile: str, do_zip: bool, sign_cmd: str | None,
         log("[!] --obfuscate 已请求，但当前许可证为 AGPL-3.0：分发必须附源码，"
             "混淆无实际意义且可能违反许可。已跳过。")
 
-    # mac 的 .app 先落在中间目录，稍后连同文档一起归置到 out_root/APP_NAME/
+    # mac 的 .app 先落在中间目录，稍后连同文档归置到 app_dir。
     distpath = BUILD_DIR / "dist" if IS_MAC else out_root
     build_info = _build_binary(profile, BUILD_DIR, distpath)
 
-    # mac：把 PyInstaller 产出的 .app 归置到 out_root/APP_NAME/（与文档同放，便于分发）
     if IS_MAC:
         app_dir.mkdir(parents=True, exist_ok=True)
         produced = Path(distpath) / f"{APP_NAME}.app"
         if not produced.is_dir():
             sys.exit(f"[×] 未找到 PyInstaller 产出的 {produced.name}")
         shutil.move(str(produced), str(app_dir / f"{APP_NAME}.app"))
+    elif IS_WIN:
+        (app_dir / f"{ZIP_SLUG}.exe").rename(app_dir / f"{APP_NAME}.exe")
 
     # 用户可见的文档与启动说明
     for src, name in DOC_ITEMS:
@@ -755,7 +757,7 @@ def main() -> int:
     ap.add_argument("--profile", choices=["full", "lite"], default="full",
                     help="full=含扫描版 OCR；lite=不含（体积小很多）")
     ap.add_argument("--onefile", action="store_true",
-                    help="生成可单独运行的 Windows EXE，放在 成品/Windows")
+                    help="生成可单独运行的 Windows EXE，放在 dist/windows")
     ap.add_argument("--zip", action="store_true", help="额外打包 zip")
     ap.add_argument("--set-version", metavar="X.Y.Z", help="更新版本号后再构建")
     ap.add_argument("--sign", metavar="CMD",
@@ -805,7 +807,7 @@ def main() -> int:
     # 码位，会在**构建已经成功之后**抛 UnicodeEncodeError，脚本以 1 退出，看起来
     # 像构建失败（CI 设了 PYTHONUTF8=1 才碰不到，本地必踩）。
     print(f"\n构建完成 [OK]  {out.relative_to(ROOT)}  共 {size / 1048576:.1f} MB")
-    print(f"给用户的文件夹：{(out / APP_NAME).relative_to(ROOT)}")
+    print(f"给用户的文件夹：{(out / ZIP_SLUG).relative_to(ROOT)}")
     return 0
 
 

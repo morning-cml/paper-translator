@@ -27,6 +27,6 @@ updates:
         patterns: ["*"]
 
 # 没有配 pip 生态是有意的：本项目对依赖有硬约束（AGPL 兼容性、
-# 新引入依赖前先核许可，见 程序/docs/第三方许可.md），且 pymupdf / onnxruntime
+# 新引入依赖前先核许可，见 app/docs/第三方许可.md），且 pymupdf / onnxruntime
 # 这类的版本跳动会直接影响版面输出与打包体积，不适合自动升。
-# 要开的话在此加一段 package-ecosystem: "pip"，directory 指到 /程序。
+# 要开的话在此加一段 package-ecosystem: "pip"，directory 指到 /app。

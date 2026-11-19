@@ -54,8 +54,8 @@ DeepSeek，也可用本地免费模型）。</p>
 满意后改回 0 翻整篇——已试译的部分有缓存，<b>不会重复收费</b>。</div>
 
 <h2>二、翻译好的文件在哪？</h2>
-<p>在项目里使用源码启动器或 <b>成品/Windows/论文翻译工具.exe</b> 时，
-<b>文档/原文/</b> 下的文件默认译到 <b>文档/译文/</b>，保留相同的子文件夹。
+<p>在项目里使用源码启动器或 <b>dist/windows/论文翻译工具.exe</b> 时，
+<b>documents/originals/</b> 下的文件默认译到 <b>documents/translations/</b>，保留相同的子文件夹。
 其他文件默认在原文件同目录生成译文。界面也可以指定输出文件夹。</p>
 <table>
 <tr><th>输出模式</th><th>生成文件名</th><th>适合什么时候用</th></tr>
@@ -102,7 +102,7 @@ console.volcengine.com/ark 申请，模型需先在控制台开通）、<b>OpenA
 可手动填写其他学科。</td></tr>
 <tr><td>术语库</td><td>一个 CSV 对照表（英文,中文），强制统一专业词译法。
 自带计算机领域 180+ 条，用 Excel/记事本即可编辑扩充
-（<span class="path">程序\glossary\cs_terms.csv</span>，存为 UTF-8）。</td></tr>
+（<span class="path">app\glossary\cs_terms.csv</span>，存为 UTF-8）。</td></tr>
 <tr><td>输出到</td><td>默认放原文件旁边；也可指定统一输出文件夹。</td></tr>
 <tr><td>离线测试模式</td><td>不联网、不花钱，用占位文字检查排版效果。日常不用勾。</td></tr>
 <tr><td>直连模式</td><td>出现 SSL/连接错误时勾上（绕过系统代理/VPN）。</td></tr>
@@ -114,7 +114,7 @@ console.volcengine.com/ark 申请，模型需先在控制台开通）、<b>OpenA
 <li>点开始后，日志会先显示<b>费用预估</b>：「预计需请求 N 段，约 M 万 tokens」。
 一篇 15 页论文全文约 3~4 万 tokens，用 DeepSeek 通常只要几毛钱。</li>
 <li><b>翻译缓存</b>：译过的段落自动存在本机
-（<span class="path">程序\cache\</span>）。同一篇文档再翻（换输出模式、
+（<span class="path">app\data\cache\</span>）。同一篇文档再翻（换输出模式、
 补失败段、重新生成）几乎不再花钱。</li>
 <li>省钱三招：先<b>试译 2 页</b>再翻整篇；模型换 <b>v4-flash</b>；
 取消<b>思考模式</b>。</li>
@@ -146,7 +146,7 @@ console.volcengine.com/ark 申请，模型需先在控制台开通）、<b>OpenA
 <p>看那个黑色窗口里显示的网址（形如
 <span class="path">http://127.0.0.1:8763/</span>），手动复制到浏览器打开即可。
 若窗口里有红色报错，把截图发给维护者。<br>
-实在起不来时，可双击 <span class="path">程序\备用-经典界面.bat</span> 使用
+实在起不来时，可双击 <span class="path">app\备用-经典界面.bat</span> 使用
 经典桌面界面应急（功能与网页版相同，但不再更新、没有皮肤）。</p>
 <h3>想彻底离线免费用？</h3>
 <p>安装 <span class="path">https://ollama.com</span>，执行
@@ -156,21 +156,21 @@ console.volcengine.com/ark 申请，模型需先在控制台开通）、<b>OpenA
 <h2>七、文件夹里都是什么？哪些能删？</h2>
 <table>
 <tr><th>位置</th><th>是什么</th><th>能删吗</th></tr>
-<tr><td><span class="path">成品\Windows\论文翻译工具.exe</span></td><td>Windows 单文件版，双击启动</td><td>可从源码重新构建</td></tr>
+<tr><td><span class="path">dist\windows\论文翻译工具.exe</span></td><td>Windows 单文件版，双击启动</td><td>可从源码重新构建</td></tr>
 <tr><td><span class="path">启动论文翻译.bat</span></td><td>Windows 源码入口，双击启动</td><td><b>别删</b></td></tr>
 <tr><td><span class="path">使用说明.html</span></td><td>本说明</td><td>可删</td></tr>
-<tr><td><span class="path">程序\</span></td><td>程序本体（代码、配置、术语库、模型）</td><td><b>别删、别改名</b></td></tr>
-<tr><td><span class="path">文档\原文\</span>、<span class="path">文档\译文\</span></td><td>本地原文和译文</td><td>按需保留</td></tr>
-<tr><td><span class="path">程序\data\config.json</span></td><td>你的设置（含 API Key，勿外传）</td><td>删了要重填设置</td></tr>
-<tr><td><span class="path">程序\data\cache\</span></td><td>翻译缓存</td><td>可删。删后重译会重新计费</td></tr>
-<tr><td><span class="path">程序\data\models\</span></td><td>版面分析模型（识别表格/图区）</td><td>可删。删后关闭此增强</td></tr>
-<tr><td><span class="path">程序\data\selftest_out\</span></td><td>自测输出的对比图</td><td>可删</td></tr>
-<tr><td><span class="path">程序\docs\</span></td><td>开发文档（交接说明、任务清单）</td><td>建议保留</td></tr>
+<tr><td><span class="path">app\</span></td><td>程序本体（代码、配置、术语库、模型）</td><td><b>别删、别改名</b></td></tr>
+<tr><td><span class="path">documents\originals\</span>、<span class="path">documents\translations\</span></td><td>本地原文和译文</td><td>按需保留</td></tr>
+<tr><td><span class="path">app\data\config.json</span></td><td>你的设置（含 API Key，勿外传）</td><td>删了要重填设置</td></tr>
+<tr><td><span class="path">app\data\cache\</span></td><td>翻译缓存</td><td>可删。删后重译会重新计费</td></tr>
+<tr><td><span class="path">app\data\models\</span></td><td>版面分析模型（识别表格/图区）</td><td>可删。删后关闭此增强</td></tr>
+<tr><td><span class="path">app\data\selftest_out\</span></td><td>自测输出的对比图</td><td>可删</td></tr>
+<tr><td><span class="path">app\docs\</span></td><td>开发文档（交接说明、任务清单）</td><td>建议保留</td></tr>
 </table>
 <p>将单文件 EXE 复制到项目外使用时，设置和缓存默认保存在 EXE 同级的 <code>data</code> 文件夹里。</p>
 
 <h2>八、附录：命令行用法（可选，给会用命令行的人）</h2>
-<p>在 <span class="path">程序</span> 文件夹打开终端：</p>
+<p>在 <span class="path">app</span> 文件夹打开终端：</p>
 <table>
 <tr><th>想做什么</th><th>命令</th></tr>
 <tr><td>翻译整篇</td><td><code>py translate_cli.py "论文.pdf"</code></td></tr>
@@ -179,11 +179,11 @@ console.volcengine.com/ark 申请，模型需先在控制台开通）、<b>OpenA
 <tr><td>上下对照版</td><td><code>py translate_cli.py "论文.pdf" --mode updown</code></td></tr>
 <tr><td>指定学科</td><td><code>py translate_cli.py "论文.pdf" --domain 生物医学</code></td></tr>
 <tr><td>不花钱检查排版</td><td><code>py translate_cli.py "论文.pdf" --mock</code></td></tr>
-<tr><td>回填后端自测</td><td>双击 <span class="path">程序\自测-PyMuPDF.bat</span></td></tr>
+<tr><td>回填后端自测</td><td>双击 <span class="path">app\自测-PyMuPDF.bat</span></td></tr>
 </table>
 <p class="muted">更多参数：<code>py translate_cli.py -h</code>。
-技术文档见 <span class="path">程序\README.md</span> 与
-<span class="path">程序\docs\交接说明_HANDOFF.md</span>。</p>
+技术文档见 <span class="path">app\README.md</span> 与
+<span class="path">app\docs\交接说明_HANDOFF.md</span>。</p>
 
 <h2>九、许可与版权</h2>
 <p>本软件是<b>自由软件</b>，以 <b>GNU Affero GPL v3（AGPL-3.0）</b> 发布，

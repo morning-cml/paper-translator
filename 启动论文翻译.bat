@@ -3,15 +3,15 @@ chcp 65001 >nul
 set PYTHONUTF8=1
 title 论文翻译工具
 
-if not exist "%~dp0程序\webui.py" (
+if not exist "%~dp0app\webui.py" (
   echo.
-  echo    [x] 未找到「程序」文件夹（应与本脚本在同一目录）。
-  echo    请不要移动、重命名或删除「程序」文件夹。
+  echo    [x] 未找到「app」文件夹（应与本脚本在同一目录）。
+  echo    请不要移动、重命名或删除「app」文件夹。
   echo.
   pause
   exit /b 1
 )
-cd /d "%~dp0程序"
+cd /d "%~dp0app"
 
 call find_python.bat
 if errorlevel 1 (
