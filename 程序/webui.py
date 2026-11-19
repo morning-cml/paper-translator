@@ -20,9 +20,6 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
-if not getattr(sys, "frozen", False):
-    os.chdir(ROOT)
 
 from src.paths import resource  # noqa: E402
 
@@ -30,7 +27,7 @@ WEB = resource("web")           # 打包后指向解包目录内的前端资源
 
 from src.config import load_config, save_config  # noqa: E402
 from src.pipeline import (SUPPORTED_EXTS, CancelledError,  # noqa: E402
-                          check_connection, output_suffix, translate_document)
+                          check_connection, default_output_path, translate_document)
 
 JOBS: dict = {}
 JOBS_LOCK = threading.Lock()
@@ -55,13 +52,6 @@ _MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 # 任务执行（后台线程；一次一个活动任务，与 tkinter 版一致）
 # ---------------------------------------------------------------------------
 
-def _out_path(src: str, mode: str, outdir: str = "") -> str:
-    p = Path(src)
-    ext = p.suffix.lower()
-    base = Path(outdir) if outdir else p.parent
-    return str(base / (p.stem + output_suffix(mode, ext) + ext))
-
-
 def _run_job(job_id: str, files: list, overrides: dict, mock: bool,
              outdir: str = ""):
     job = JOBS[job_id]
@@ -79,28 +69,32 @@ def _run_job(job_id: str, files: list, overrides: dict, mock: bool,
         if not mock and not job["cancel"].is_set():
             job["message"] = "正在检测翻译服务连接…"
             ok, msg = check_connection(cfg)
+            if job["cancel"].is_set():
+                raise CancelledError()
             job["log"].append(msg)
             if not ok:
                 job["status"] = "error"
                 job["message"] = msg
                 return
         n = max(len(files), 1)
+        reserved = {Path(path).resolve() for path in files}
         for i, f in enumerate(files):
             if job["cancel"].is_set():
                 raise CancelledError("已取消。")
             base, span = i / n, 1 / n
             job["log"].append(f"—— [{i + 1}/{n}] {Path(f).name} ——")
-            out = _out_path(f, cfg.output_mode, outdir)
+            out = default_output_path(f, cfg.output_mode, outdir, reserved=reserved)
             res = translate_document(
-                f, out, cfg, mock=mock,
+                f, str(out), cfg, mock=mock,
                 progress=lambda m, fr: log(m, fr, base, span),
                 should_cancel=job["cancel"].is_set)
             job["outputs"].append({"file": res["output"],
                                    "pages": res["pages"],
                                    "backend": res["backend"]})
-        job["status"] = "done"
+            reserved.add(Path(res["output"]).resolve())
         job["message"] = "全部完成 ✔"
         job["percent"] = 100
+        job["status"] = "done"
     except CancelledError:
         job["status"] = "cancelled"
         job["message"] = "已取消。"
@@ -420,7 +414,9 @@ def main(app_window: bool = True):
     app_window=True 时优先用原生应用窗口（pywebview，无地址栏），
     装不上或启动失败则自动回退到系统浏览器——两条路走的是同一套界面。
     """
-    # 启动时精准清理上次可能被强杀残留的临时文件（只删本程序自己的 .tmp/.part）
+    if not getattr(sys, "frozen", False):
+        os.chdir(ROOT)
+    # 清理旧版配置及缓存留下的固定名临时文件。
     from src.paths import sweep_temp, user_path
     sweep_temp(str(user_path("config.json")),
                str(user_path("cache", "translations.json")))

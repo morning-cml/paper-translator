@@ -103,3 +103,17 @@ def test_multilang_target_english(src_deck, tmp_path):
                              mock=True)
     # 源本就是英文 → looks_like(en) 命中 → 0 段可译
     assert res["blocks"] == 0
+
+
+def test_translate_pptx_with_missing_notes_placeholder(tmp_path):
+    deck = pptx.Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[5])
+    slide.shapes.title.text = "Research methods"
+    notes = slide.notes_slide.notes_placeholder
+    notes._element.getparent().remove(notes._element)
+    source = tmp_path / "missing-notes.pptx"
+    output = tmp_path / "output.pptx"
+    deck.save(str(source))
+    result = translate_document(str(source), str(output), load_config(), mock=True)
+    assert result["blocks"] == 1
+    assert output.is_file()

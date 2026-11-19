@@ -40,6 +40,36 @@ def test_atomic_output_does_not_clobber_existing_on_failure(tmp_path):
     assert final.read_text(encoding="utf-8") == "GOOD", "旧的好文件应原样保留"
 
 
+def test_overlapping_outputs_stage_independently(tmp_path):
+    final = tmp_path / "out.txt"
+    with pytest.raises(RuntimeError, match="cancelled"):
+        with atomic_output(str(final)) as cancelled:
+            Path(cancelled.tmp).write_text("partial", encoding="utf-8")
+            with atomic_output(str(final)) as completed:
+                assert completed.tmp != cancelled.tmp
+                Path(completed.tmp).write_text("complete", encoding="utf-8")
+            assert Path(cancelled.tmp).read_text(encoding="utf-8") == "partial"
+            raise RuntimeError("cancelled")
+    assert final.read_text(encoding="utf-8") == "complete"
+    assert list(tmp_path.iterdir()) == [final]
+
+
+def test_source_user_data_prefers_current_location_with_per_file_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "resource_dir", lambda: tmp_path)
+    monkeypatch.setattr(paths, "_user_dir_cache", None)
+    old_config = tmp_path / "config.json"
+    old_config.touch()
+    new_cache = tmp_path / "data" / "cache" / "translations.json"
+    new_cache.parent.mkdir(parents=True)
+    new_cache.touch()
+
+    assert paths.user_path("config.json") == old_config
+    assert paths.user_path("cache", "translations.json") == new_cache
+    assert paths.user_path("error.log") == tmp_path / "data" / "error.log"
+    new_config = tmp_path / "data" / "config.json"
+    new_config.touch()
+    assert paths.user_path("config.json") == new_config
+
 def test_atomic_output_locked_target_falls_back_to_free_name(tmp_path):
     """最终名无法覆盖（这里用"已是目录"模拟被占用）→ 换个名保住成果。"""
     final = tmp_path / "out.pdf"

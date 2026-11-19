@@ -331,7 +331,7 @@ export function initRun() {
       return toast("请填写 API Key（或勾选离线测试）");
     const outdir = outdirValue();
     if ($("s-out-custom").checked && !outdir)
-      return toast("请先选择输出文件夹（或改回“原文件同目录”）");
+      return toast("请先选择输出文件夹（或改回“默认位置”）");
     log.textContent = ""; lastLogLen = 0; results.innerHTML = "";
     // 记住设置；未勾"记住"时 Key 不落盘（仅本次任务使用）
     const saved = { ...overrides };

@@ -10,7 +10,7 @@
      · 有 pymupdf → 用「PyMuPDF 精确抹除」后端
      · 没有       → 提示安装命令，并用 reportlab 兜底后端跑
   3. 校验输出页数、文字层（原文应被删除/覆盖、中文应写入）
-  4. 把原文页与译文页渲染成 PNG 存到 selftest_out/ 供目检
+  4. 把原文页与译文页渲染成 PNG 存到 data/selftest_out/ 供目检
 """
 from __future__ import annotations
 
@@ -18,12 +18,8 @@ import sys
 import traceback
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-OUT_DIR = ROOT / "selftest_out"
-# 真实论文放在外层用户目录（程序/ 的上一级），找不到再看本目录
-_PAPER_NAME = "Observing a robot peer's failures facilitates students' classroom learning.pdf"
-PAPER = (ROOT.parent / _PAPER_NAME) if (ROOT.parent / _PAPER_NAME).exists() else (ROOT / _PAPER_NAME)
-SAMPLE = ROOT / "samples" / "sample_paper.pdf"
+from samples.fixtures import SAMPLE_PDF, find_paper
+from src.paths import user_path
 
 
 def say(msg: str):
@@ -60,24 +56,20 @@ def main() -> int:
         say("    安装精确回填组件：python -m pip install pymupdf fonttools")
 
     # ---- 2. 选测试文件 ----
-    if PAPER.exists():
-        src_pdf = PAPER
-    elif SAMPLE.exists():
-        src_pdf = SAMPLE
-    else:
+    src_pdf = find_paper() or SAMPLE_PDF
+    if not src_pdf.is_file():
         say("[x] 找不到测试 PDF（15 页论文或 samples/sample_paper.pdf）")
         return 1
     say(f"[✓] 测试文件：{src_pdf.name}")
 
     # ---- 3. 跑流水线（Mock，离线）----
-    sys.path.insert(0, str(ROOT))
-    from src.config import load_config
+    from src.config import Config
     from src.pipeline import translate_pdf
 
-    OUT_DIR.mkdir(exist_ok=True)
-    out_pdf = OUT_DIR / (src_pdf.stem + "_selftest.pdf")
+    out_dir = user_path("selftest_out")
+    out_pdf = out_dir / (src_pdf.stem + "_selftest.pdf")
     backend_req = "pymupdf" if has_fitz else "reportlab"
-    cfg = load_config(render_backend=backend_req)
+    cfg = Config(render_backend=backend_req)
 
     def progress(msg, frac):
         say(f"    [{int(frac * 100):3d}%] {msg}")
@@ -91,6 +83,7 @@ def main() -> int:
         return 2
     say(f"[✓] 流水线完成：{res['pages']} 页 / {res['blocks']} 段 / "
         f"后端 {res['backend']}")
+    out_pdf = Path(res["output"])
     if has_fitz and res["backend"] != "pymupdf":
         say("[!] 注意：pymupdf 已安装但实际用了兜底后端（见上方日志原因）")
 
@@ -98,7 +91,7 @@ def main() -> int:
     import pdfplumber
     ok = True
     with pdfplumber.open(str(src_pdf)) as a, pdfplumber.open(str(out_pdf)) as b:
-        pages_expected = len(a.pages) * (2 if cfg.output_mode == "bilingual" else 1)
+        pages_expected = len(a.pages)
         if len(b.pages) != pages_expected:
             say(f"[x] 页数不符：{len(b.pages)} != {pages_expected}")
             ok = False
@@ -122,16 +115,16 @@ def main() -> int:
         # 渲染 PNG 供目检
         try:
             a.pages[pi].to_image(resolution=110).save(
-                str(OUT_DIR / f"page{pi + 1}_原文.png"))
+                str(out_dir / f"page{pi + 1}_原文.png"))
             b.pages[pi].to_image(resolution=110).save(
-                str(OUT_DIR / f"page{pi + 1}_译文.png"))
-            say(f"[✓] 已导出对比图：selftest_out/page{pi + 1}_原文.png / _译文.png")
+                str(out_dir / f"page{pi + 1}_译文.png"))
+            say(f"[✓] 已导出对比图到 {out_dir}")
         except Exception as e:  # noqa: BLE001
             say(f"[!] PNG 导出失败（不影响主功能）：{e}")
 
     say("-" * 62)
     if ok:
-        say("自测通过 ✔  请打开 selftest_out/ 目检两张 PNG：")
+        say(f"自测通过 ✔  请打开 {out_dir} 目检两张 PNG：")
         say("  · 中文应落在原文对应位置，图片/公式保留")
         say("  · PyMuPDF 后端：无白色遮盖块（深色背景也干净）")
         say(f"  · 也可直接打开译文 PDF：{out_pdf}")

@@ -24,12 +24,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from .paths import data_file, user_dir
+from .paths import data_file
 
 MODEL_NAME = "doclayout_yolo_docstructbench_imgsz1024.onnx"
-ROOT = user_dir()
-# 模型体积大（72MB），既可随程序分发，也可由用户自行放入用户数据目录
-DEFAULT_MODEL = data_file("models", MODEL_NAME)
 
 _IMGSZ = 1024
 _CONF = 0.40
@@ -43,10 +40,10 @@ Rect = Tuple[float, float, float, float]
 
 
 def model_path(explicit: str = "") -> Optional[Path]:
-    p = Path(explicit) if explicit else DEFAULT_MODEL
-    if explicit and not p.is_absolute():
-        p = ROOT / p
-    return p if p.exists() else None
+    p = Path(explicit) if explicit else Path("models", MODEL_NAME)
+    if not p.is_absolute():
+        p = data_file(*p.parts)
+    return p if p.is_file() else None
 
 
 def available(explicit: str = "") -> bool:

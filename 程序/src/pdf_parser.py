@@ -973,17 +973,17 @@ def _promote_full_tails(full: list, side: list) -> None:
 
 
 def parse_pdf(path: str, progress=None, formula_font_pattern: str = "",
-              formula_char_pattern: str = "") -> List[PageLayout]:
+              formula_char_pattern: str = "", *, check_cancel=None) -> List[PageLayout]:
     """解析整份 PDF。progress(msg, frac) 可选——OCR 扫描页较慢，逐页上报。
 
     formula_font_pattern / formula_char_pattern：追加的公式检测规则（正则，
     见 `formula_rules`）。留空即完全沿用内置表，行为一字不变。
     """
     with formula_rules(formula_font_pattern, formula_char_pattern):
-        return _parse_pdf(path, progress)
+        return _parse_pdf(path, progress, check_cancel)
 
 
-def _parse_pdf(path: str, progress=None) -> List[PageLayout]:
+def _parse_pdf(path: str, progress=None, check_cancel=None) -> List[PageLayout]:
     from . import layout_model as _lm
     from . import ocr as _ocr
 
@@ -996,6 +996,8 @@ def _parse_pdf(path: str, progress=None) -> List[PageLayout]:
         with pdfplumber.open(path) as pdf:
             n = max(len(pdf.pages), 1)
             for i, page in enumerate(pdf.pages):
+                if check_cancel:
+                    check_cancel()
                 layout = _parse_page(page, i, engine)
                 if lmodel is not None:
                     dets = lmodel.detect(path, i)

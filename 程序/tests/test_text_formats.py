@@ -133,6 +133,33 @@ def test_markdown_code_block_untouched(tmp_path):
     assert "```python" in out
 
 
+def test_markdown_larger_fence_contains_shorter_fence(tmp_path):
+    block = (
+        "before translation\n\n````markdown\n"
+        "```python\nvalue = trusted_code()\n```\n"
+        "This text is inside the outer example.\n````\n"
+    )
+    out, result = _mock(tmp_path, "nested.md", block)
+    assert result["blocks"] == 1
+    assert "````markdown\n```python\nvalue = trusted_code()\n```\n" in out
+    assert "This text is inside the outer example.\n````" in out
+
+
+def test_markdown_nested_placeholders_restore_code(tmp_path):
+    out, _ = _mock(tmp_path, "nested.md", "Use `array[index]` and `⟦F1⟧ ⟦F02⟧` in this expression.\n")
+    assert "`array[index]`" in out
+    assert "`⟦F1⟧ ⟦F02⟧`" in out
+    assert out.count("⟦F") == 2
+
+
+def test_markdown_escaped_pipe_stays_in_table_cell(tmp_path):
+    content = "| Operation | Code |\n| --- | --- |\n| Bitwise or | `a \\| b` |\n"
+    out, result = _mock(tmp_path, "operators.md", content)
+    assert result["blocks"] == 3
+    assert "`a \\| b`" in out
+    assert len(re.findall(r"(?<!\\)\|", out.splitlines()[-1])) == 3
+
+
 def test_markdown_structure_preserved(tmp_path):
     out, _ = _mock(tmp_path, "a.md", MD)
     for marker in ("---\ntitle: Sample Paper", "# ", "## ", "- ", "> ",
@@ -189,6 +216,34 @@ def test_srt_text_translated(tmp_path):
     out, _ = _mock(tmp_path, "a.srt", SRT)
     assert _cjk(out)
     assert "-->" in out
+
+
+def test_utf16_srt_is_decoded_before_parsing(tmp_path):
+    source = tmp_path / "source.srt"
+    output = tmp_path / "output.srt"
+    source.write_bytes(SRT.replace("\n", "\r\n").encode("utf-16"))
+    result = translate_document(str(source), str(output), load_config(), mock=True)
+    text = output.read_bytes().decode("utf-8")
+    assert result["blocks"] == 2
+    assert text.startswith("1\r\n00:00:01,000 --> 00:00:04,000\r\n")
+    assert _cjk(text)
+
+
+def test_multilingual_subtitles_send_latin_source_to_translator(tmp_path):
+    from src.translator import BaseTranslator
+
+    class French(BaseTranslator):
+        def _translate_batch(self, batch, glossary_block):
+            return ["Bonjour à tous." for _ in batch]
+
+    source = tmp_path / "source.srt"
+    output = tmp_path / "french.srt"
+    source.write_text(SRT, encoding="utf-8")
+    result = translate_document(str(source), str(output),
+                                load_config(source_lang="auto", target_lang="fr"),
+                                translator=French(), mock=True)
+    assert result["blocks"] == 2
+    assert output.read_text(encoding="utf-8").count("Bonjour à tous.") == 2
 
 
 def test_srt_parse_structure():

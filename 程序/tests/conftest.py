@@ -14,6 +14,8 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from samples.fixtures import PAPER_ENV, PAPER_NAME, SAMPLE_PDF as SAMPLE, find_paper
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _isolate_user_config(tmp_path_factory):
@@ -47,22 +49,9 @@ def _isolate_user_config(tmp_path_factory):
 # 现在：可用 PAPER_TRANSLATOR_TEST_PAPER 指定任意路径；本机缺失时在结果末尾
 # **显式告警**（见 pytest_terminal_summary），不再无声无息。CI 上本就没有这份
 # 论文，属预期跳过，不告警。
-_PAPER_NAME = ("Observing a robot peer's failures facilitates "
-               "students' classroom learning.pdf")
-_PAPER_ENV = "PAPER_TRANSLATOR_TEST_PAPER"
-SAMPLE = ROOT / "samples" / "sample_paper.pdf"
 
 
-def _find_paper() -> Path | None:
-    override = os.environ.get(_PAPER_ENV)
-    if override:
-        p = Path(override).expanduser()
-        return p if p.is_file() else None
-    p = ROOT.parent / _PAPER_NAME          # 约定位置：程序/ 的上一级
-    return p if p.is_file() else None
-
-
-PAPER = _find_paper()
+PAPER = find_paper()
 _IN_CI = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
 
 
@@ -73,16 +62,16 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     n = len(terminalreporter.stats.get("skipped", []))
     terminalreporter.write_sep("=", "基准论文缺失", yellow=True, bold=True)
     terminalreporter.write_line(
-        f"未找到《{_PAPER_NAME}》，{n} 项真实论文回归**未执行**"
+        f"未找到《{PAPER_NAME}》，{n} 项测试跳过"
         f"（含解析结构不变量）。")
     terminalreporter.write_line(
-        f"放回 {ROOT.parent} 即可，或设 {_PAPER_ENV}=<pdf 路径> 指向别处。")
+        f"放回 {ROOT.parent / '文档' / '原文'}，或设 {PAPER_ENV}=<pdf 路径>。")
 
 
 @pytest.fixture(scope="session")
 def paper_path():
     if PAPER is None:
-        pytest.skip(f"基准论文不在工作区（可用 {_PAPER_ENV} 指定路径）")
+        pytest.skip(f"基准论文不在工作区（可用 {PAPER_ENV} 指定路径）")
     return str(PAPER)
 
 

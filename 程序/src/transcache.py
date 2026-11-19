@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import threading
 from pathlib import Path
 from typing import Optional
+
+from .paths import write_atomic_text
 
 
 class TransCache:
@@ -25,11 +26,6 @@ class TransCache:
         self._lock = threading.Lock()
         self._dirty = False
         self._data: dict = {}
-        # 清理上次进程被强杀时可能残留的半截临时文件（精准，只删本文件的 .tmp）
-        try:
-            self.path.with_name(self.path.name + ".tmp").unlink()
-        except OSError:
-            pass
         try:
             if self.path.exists():
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -62,11 +58,7 @@ class TransCache:
             if not self._dirty:
                 return
             try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = self.path.with_name(self.path.name + ".tmp")
-                tmp.write_text(json.dumps(self._data, ensure_ascii=False),
-                               encoding="utf-8")
-                os.replace(tmp, self.path)
+                write_atomic_text(self.path, json.dumps(self._data, ensure_ascii=False))
                 self._dirty = False
             except Exception:  # noqa: BLE001 — 落盘失败不致命，下批再试
                 pass

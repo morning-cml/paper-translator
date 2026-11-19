@@ -16,7 +16,7 @@ from __future__ import annotations
 from io import BytesIO
 from typing import Dict, List, Optional, Tuple
 
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter, Transformation
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
@@ -156,6 +156,24 @@ def _make_overlay(layout: PageLayout, clipper: _FormulaClipper) -> Optional[Byte
 # 输出组装
 # ---------------------------------------------------------------------------
 
+def _page_geometry(page) -> tuple[float, float, Transformation, Transformation]:
+    """返回阅读器中的宽高，以及 PDF 原坐标与显示坐标间的变换。"""
+    box = page.mediabox
+    width, height = float(box.width), float(box.height)
+    rotation = page.rotation % 360
+    if not rotation:
+        return width, height, Transformation(), Transformation()
+
+    cx, cy = float(box.left) + width / 2, float(box.bottom) + height / 2
+    if rotation in (90, 270):
+        width, height = height, width
+    to_display = (Transformation().translate(-cx, -cy)
+                  .rotate(-rotation).translate(width / 2, height / 2))
+    to_source = (Transformation().translate(-width / 2, -height / 2)
+                 .rotate(rotation).translate(cx, cy))
+    return width, height, to_display, to_source
+
+
 def build_output(input_path: str, output_path: str,
                  layouts: List[PageLayout], mode: str = "translated") -> None:
     _ensure_font()
@@ -166,39 +184,41 @@ def build_output(input_path: str, output_path: str,
         reader_orig = (PdfReader(input_path)
                        if mode in ("bilingual", "sidebyside", "updown") else None)
 
-        from pypdf import Transformation
-
         # 覆盖层一律合并进**已挂到 writer 上的页**：往 reader 的游离页上
         # merge_page 已被 pypdf 弃用（"proved being unreliable"），7.0 起移除。
         for i, page in enumerate(reader_main.pages):
             layout = layouts[i] if i < len(layouts) else None
             overlay = _make_overlay(layout, clipper) if layout else None
             ov_page = PdfReader(overlay).pages[0] if overlay is not None else None
+            w, h, to_display, to_source = _page_geometry(page)
 
             if mode in ("sidebyside", "updown"):
-                w = float(page.mediabox.width)
-                h = float(page.mediabox.height)
                 if mode == "sidebyside":
                     # T4 左右对照：2W×H 宽页，左贴原文、右贴译文
                     canvas_page = writer.add_blank_page(width=2 * w, height=h)
-                    orig_at, tr_at = Transformation(), Transformation().translate(tx=w, ty=0)
+                    orig_pos, tr_pos = (0, 0), (w, 0)
                 else:
                     # 上下对照：W×2H 长页，上原文下译文。页宽不变，「适合宽度」下
                     # 仍是 100%——左右对照在同样模式下只有一半，这是它存在的理由。
                     # PDF 坐标原点在**左下**、y 向上：上半 = ty h~2h，下半 = ty 0~h。
                     canvas_page = writer.add_blank_page(width=w, height=2 * h)
-                    orig_at, tr_at = Transformation().translate(tx=0, ty=h), Transformation()
-                canvas_page.merge_transformed_page(reader_orig.pages[i], orig_at)
-                canvas_page.merge_transformed_page(page, tr_at)
-                if ov_page is not None:   # 覆盖层与译文页同一位移
-                    canvas_page.merge_transformed_page(ov_page, tr_at)
+                    orig_pos, tr_pos = (0, h), (0, 0)
+                canvas_page.merge_transformed_page(reader_orig.pages[i],
+                                                   to_display.translate(*orig_pos))
+                canvas_page.merge_transformed_page(page, to_display.translate(*tr_pos))
+                if ov_page is not None:  # overlay 已在显示坐标系内，只需平移
+                    canvas_page.merge_transformed_page(ov_page, Transformation().translate(*tr_pos))
                 continue
 
             if mode == "bilingual":
                 writer.add_page(reader_orig.pages[i])  # 先放原文页
             out_page = writer.add_page(page)  # 译文页（translated 模式即为唯一页）
             if ov_page is not None:
-                out_page.merge_page(ov_page)
+                if page.rotation % 360:
+                    # 保留原页 /Rotate 和注释坐标，避免译文随页面再转一次。
+                    out_page.merge_transformed_page(ov_page, to_source)
+                else:
+                    out_page.merge_page(ov_page)
 
         with open(output_path, "wb") as f:
             writer.write(f)

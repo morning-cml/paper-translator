@@ -8,7 +8,7 @@
 
 * **用户数据目录**（可写，跨版本保留）：config.json（含 API Key）、翻译缓存、
   版面模型、用户字体
-  - 源码运行 → `程序/`（保持现状，开发时一切在眼前）
+  - 源码运行 → `程序/`下的 data/（兼容旧路径）
   - 打包运行 → exe 同级的 `data/`（便携优先）；若该处不可写（如装在
     Program Files、或 macOS 的 .app 包内），退回各平台用户目录下的
     `论文翻译工具/`（Win=%APPDATA%、mac=~/Library/Application Support、
@@ -22,13 +22,17 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+from itertools import count
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Optional
 
 # 数据目录名。**故意不从 version.py 导入**：那个是随时可改的「产品名」，
 # 这个是老用户硬盘上已经存在的目录名——两者绑死的话，将来再改一次名就会
 # 又一次悄悄丢掉所有人的 Key 和缓存。改这里必须同时加一条迁移（见下）。
 APP_NAME = "论文翻译工具"
 _LEGACY_APP_NAMES = ("PDF翻译工具",)   # v1.1.0 及更早
+_SOURCE_USER_ITEMS = {"config.json", "cache", "models", "error.log", "selftest_out"}
 
 
 def is_frozen() -> bool:
@@ -45,9 +49,8 @@ def resource_dir() -> Path:
 def _writable(p: Path) -> bool:
     try:
         p.mkdir(parents=True, exist_ok=True)
-        probe = p / ".write_test"
-        probe.write_text("x", encoding="utf-8")
-        probe.unlink()
+        with NamedTemporaryFile(dir=p, prefix=".write-test-"):
+            pass
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -74,7 +77,7 @@ def _adopt_legacy_dir(base: Path) -> Path:
         try:
             old.rename(new)
         except OSError:
-            return old          # 搬不动就地用，绝不让用户数据失联
+            return new if new.is_dir() else old
         return new
     return new
 
@@ -102,7 +105,7 @@ def user_dir() -> Path:
         return _user_dir_cache
 
     if not is_frozen():
-        _user_dir_cache = Path(__file__).resolve().parent.parent
+        _user_dir_cache = resource_dir() / "data"
         return _user_dir_cache
 
     portable = Path(sys.executable).resolve().parent / "data"
@@ -120,7 +123,13 @@ def resource(*parts: str) -> Path:
 
 
 def user_path(*parts: str) -> Path:
-    return user_dir().joinpath(*parts)
+    current = user_dir().joinpath(*parts)
+    # 单项兼容旧位置。源码升级时可继续原地使用，也可以逐项迁移到 data/。
+    if not is_frozen() and parts and parts[0] in _SOURCE_USER_ITEMS and not current.exists():
+        legacy = resource(*parts)
+        if legacy.exists():
+            return legacy
+    return current
 
 
 def data_file(*parts: str) -> Path:
@@ -153,13 +162,33 @@ def _silent_unlink(p) -> None:
         Path(p).unlink()
 
 
-def _free_sibling(path: Path) -> Path:
+def free_output_sibling(path: Path, reserved: Optional[set[Path]] = None) -> Path:
     """在 path 同目录找一个不冲突的名字：X (1).pdf、X (2).pdf …"""
-    for i in range(1, 100):
+    for i in count(1):
         cand = path.with_name(f"{path.stem} ({i}){path.suffix}")
-        if not cand.exists():
+        if (not cand.exists() and not cand.is_symlink()
+                and (not reserved or cand.resolve() not in reserved)):
             return cand
-    return path.with_name(f"{path.stem} ({os.getpid()}){path.suffix}")
+
+
+@contextlib.contextmanager
+def staged_file(destination: Path):
+    """在目标目录创建独占的临时文件，退出时清理未落位的文件。"""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=destination.parent, prefix=".paper-translator-",
+                            suffix=".part", delete=False) as part:
+        tmp = Path(part.name)
+    try:
+        yield tmp
+    finally:
+        _silent_unlink(tmp)
+
+
+def write_atomic_text(destination: Path, content: str) -> None:
+    """原子替换指定文本文件。配置与缓存必须落在调用方指定的路径。"""
+    with staged_file(destination) as tmp:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, destination)
 
 
 class OutputError(RuntimeError):
@@ -167,14 +196,13 @@ class OutputError(RuntimeError):
 
 
 class AtomicOutput:
-    """atomic_output() 交给调用方的句柄：写 .tmp，退出时才原子落位。"""
+    """atomic_output() 的句柄，记录独立的临时文件与实际落位路径。"""
 
-    __slots__ = ("final", "tmp", "path")
+    __slots__ = ("tmp", "path")
 
-    def __init__(self, final: Path):
-        self.final = final
-        self.tmp = str(final.with_name(final.name + ".part"))
-        self.path = str(final)   # 实际落位路径（目标被占用时可能自动改名）
+    def __init__(self, final: Path, tmp: Path):
+        self.tmp = str(tmp)
+        self.path = str(final)
 
 
 @contextlib.contextmanager
@@ -191,33 +219,25 @@ def atomic_output(final_path: str):
             backend.build_output(..., h.tmp, ...)
         actual_path = h.path
     """
-    h = AtomicOutput(Path(final_path))
-    h.final.parent.mkdir(parents=True, exist_ok=True)
-    _silent_unlink(h.tmp)
-    try:
+    final = Path(final_path)
+    with staged_file(final) as tmp:
+        h = AtomicOutput(final, tmp)
         yield h
-    except BaseException:
-        _silent_unlink(h.tmp)
-        raise
-    try:
-        os.replace(h.tmp, h.final)
-    except OSError:
-        alt = _free_sibling(h.final)
         try:
-            os.replace(h.tmp, alt)
+            os.replace(tmp, final)
+        except OSError:
+            alt = free_output_sibling(final)
+            try:
+                os.replace(tmp, alt)
+            except OSError as exc:
+                raise OutputError(
+                    f"无法写出结果文件：“{final.name}”可能正被其他程序"
+                    "（如 PDF 阅读器）打开。请关闭后重试。") from exc
             h.path = str(alt)
-        except OSError as e:
-            _silent_unlink(h.tmp)
-            raise OutputError(
-                f"无法写出结果文件：“{h.final.name}”可能正被其他程序"
-                "（如 PDF 阅读器）打开。请关闭后重试。") from e
 
 
 def sweep_temp(*paths: str) -> None:
-    """精准清理**本程序自己**产生的临时残留：给定文件的 .tmp / .part 兄弟。
-
-    只删我们约定命名（.tmp 来自原子存配置/缓存，.part 来自 atomic_output）的
-    文件，绝不递归、绝不按后缀通配，避免误伤用户文件。"""
+    """清理旧版在配置和缓存旁使用固定名字的临时文件。"""
     for base in paths:
         for suffix in (".tmp", ".part"):
             _silent_unlink(str(base) + suffix)

@@ -98,6 +98,50 @@ def test_bilingual_appends_paragraphs(src_doc, tmp_path):
     assert len(texts) > src_n, "双语模式段落数应增加"
 
 
+@pytest.mark.parametrize("mode", ["translated", "bilingual"])
+def test_run_with_text_picture_and_page_break_preserves_non_text(tmp_path, mode):
+    from io import BytesIO
+
+    from docx.enum.text import WD_BREAK
+    from PIL import Image
+
+    image = BytesIO()
+    Image.new("RGB", (10, 10), "blue").save(image, format="PNG")
+    image.seek(0)
+    doc = docx.Document()
+    run = doc.add_paragraph().add_run("This diagram shows the result.")
+    run.add_picture(image)
+    run.add_break(WD_BREAK.PAGE)
+    src = tmp_path / "image.docx"
+    out = tmp_path / "output.docx"
+    doc.save(str(src))
+
+    translate_document(str(src), str(out), load_config(output_mode=mode), mock=True)
+    output = docx.Document(str(out))
+    assert len(output.inline_shapes) == 1
+    assert len(output._element.xpath(".//w:br[@w:type='page']")) == 1
+    assert any(_has_cjk(para.text) for para in output.paragraphs)
+
+
+def test_english_to_french_translates_word_runs(tmp_path):
+    from src.translator import BaseTranslator
+
+    class French(BaseTranslator):
+        def _translate_batch(self, batch, glossary_block):
+            return ["La recherche compare trois méthodes." for _ in batch]
+
+    source = tmp_path / "english.docx"
+    output = tmp_path / "french.docx"
+    doc = docx.Document()
+    doc.add_paragraph("The research compares three methods.")
+    doc.save(str(source))
+    res = translate_document(str(source), str(output),
+                             load_config(source_lang="en", target_lang="fr"),
+                             translator=French(), mock=True)
+    assert res["blocks"] == 1
+    assert docx.Document(str(output)).paragraphs[0].text == "La recherche compare trois méthodes."
+
+
 @pytest.mark.parametrize("text,expected", [
     ("135", False), ("2026 — 135", False), ("—", False), ("", False),
     ("42%", False),

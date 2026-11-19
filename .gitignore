@@ -1,10 +1,13 @@
 # ── 用户文档（不纳入版本库；这是工作区，不是产品的一部分）──
 /*.pdf
+/文档/*
+!/文档/README.md
 
 # ── 工具/环境 ──
 __pycache__/
 *.pyc
 .pytest_cache/
+.venv/
 Thumbs.db
 desktop.ini
 

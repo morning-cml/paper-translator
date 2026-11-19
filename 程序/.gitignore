@@ -1,8 +1,7 @@
 # 含 API Key，切勿提交
+/data/
 config.json
 error.log
-__pycache__/
-*.pyc
 samples/*_zh.pdf
 samples/*_bi.pdf
 # 生成物（由 samples/make_*.py 随时重建，不入库）

@@ -122,6 +122,19 @@ def looks_like(text: str, code: str) -> bool:
             and not _has_cyrillic(text))
 
 
+def should_translate_text(text: str, target_code: str = "zh",
+                          source_code: str = "auto") -> bool:
+    """Word、PowerPoint 和文本共用的送译规则。"""
+    text = (text or "").strip()
+    if sum(char.isalpha() for char in text) < 2:
+        return False
+    target = BY_CODE.get(target_code)
+    # 拉丁字母不能区分英、法、德等。源语未选定或与目标不同，交给模型判断。
+    if target and target.script_check is None and source_code != target_code:
+        return True
+    return not looks_like(text, target_code)
+
+
 def is_translated(src: str, tgt: str, target_code: str) -> bool:
     """判断 tgt 是否为 src 的有效译文（而非模型原样回退）。
 
@@ -130,12 +143,12 @@ def is_translated(src: str, tgt: str, target_code: str) -> bool:
       改判"是否与源文逐字相同"：完全相同视为未翻译（引用/专名回退），
       不同即视为已翻译。
     """
-    if not tgt or not tgt.strip():
+    if not tgt or not tgt.strip() or _norm(tgt) == _norm(src):
         return False
     L = BY_CODE.get(target_code)
     if L and L.script_check is not None:
         return L.script_check(tgt)
-    return _norm(tgt) != _norm(src)
+    return True
 
 
 # ---------------------------------------------------------------------------

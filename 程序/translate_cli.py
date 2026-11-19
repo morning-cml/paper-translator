@@ -13,7 +13,9 @@ import sys
 from pathlib import Path
 
 from src.config import load_config
-from src.pipeline import PageRangeError, output_suffix, translate_document
+from src.paths import OutputError
+from src.pipeline import (PageRangeError, check_connection, default_output_path,
+                          translate_document, validate_document_paths)
 from src.translator import TranslatorError
 
 
@@ -63,16 +65,9 @@ def main() -> int:
     args = ap.parse_args()
 
     in_path = Path(args.input)
-    if not in_path.exists():
+    if not in_path.is_file():
         print(f"找不到输入文件：{in_path}")
         return 1
-    ext = in_path.suffix.lower()
-    if args.output:
-        out_path = Path(args.output)
-    else:
-        mode = args.mode or "translated"
-        out_path = in_path.with_name(
-            in_path.stem + output_suffix(mode, ext) + ext)
 
     cfg = load_config(
         output_mode=args.mode,
@@ -93,25 +88,25 @@ def main() -> int:
         source_lang=args.source_lang,
         target_lang=args.target_lang,
     )
-
-    # 翻译前必做联通性预检（离线 mock 跳过）：连不上/Key 无效就别白跑一整篇
-    if not args.mock:
-        from src.pipeline import check_connection
-        ok, msg = check_connection(cfg)
-        print(msg)
-        if not ok:
-            return 2
+    out_path = Path(args.output) if args.output else default_output_path(args.input, cfg.output_mode)
 
     def progress(msg: str, frac: float):
         print(f"[{int(frac * 100):3d}%] {msg}")
 
     try:
+        validate_document_paths(str(in_path), str(out_path))
+        # 路径有效后再检查服务。离线 Mock 不访问 API。
+        if not args.mock:
+            ok, msg = check_connection(cfg)
+            print(msg)
+            if not ok:
+                return 2
         res = translate_document(str(in_path), str(out_path), cfg,
                                  mock=args.mock, progress=progress)
     except PageRangeError as e:
         print(f"\n--page-range 有误：{e}")
         return 2
-    except TranslatorError as e:
+    except (TranslatorError, OutputError) as e:
         print(f"\n翻译失败：{e}")
         return 2
     scope = f"{res['pages']} 页，" if res.get("pages") else ""

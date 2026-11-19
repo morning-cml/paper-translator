@@ -1,4 +1,4 @@
-"""端到端：两个后端 × 三种输出模式 × 试译模式，全部走 Mock（不联网、不计费）。"""
+"""端到端：两个后端、PDF 输出模式与试译，全部走离线 Mock。"""
 import pdfplumber
 import pytest
 
@@ -22,6 +22,44 @@ def test_backends_produce_chinese(sample_path, tmp_path, backend):
         assert len(d.pages) == res["pages"]
         assert _cjk_words(d.pages[0]) > 5, "译文页应含中文"
 
+
+@pytest.mark.parametrize("mode,dimensions,page_index", [
+    ("translated", (200, 300), 0),
+    ("bilingual", (200, 300), 1),
+    ("sidebyside", (400, 300), 0),
+    ("updown", (200, 600), 0),
+])
+def test_rotated_pdf_uses_display_coordinates(mode, dimensions, page_index, tmp_path, monkeypatch):
+    fitz = pytest.importorskip("fitz")
+    from src import layout_model
+
+    monkeypatch.setattr(layout_model, "available", lambda: False)
+    source = tmp_path / "rotate.pdf"
+    output = tmp_path / "translated.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=300, height=200)
+        page.insert_text((70, 170), "The robot learns from data.", fontsize=10, rotate=90)
+        page.insert_text((87, 170), "The method improves accuracy.", fontsize=10, rotate=90)
+        page.set_rotation(90)
+        doc.save(str(source))
+
+    result = translate_pdf(str(source), str(output), load_config(output_mode=mode), mock=True)
+    assert result["backend"] == "reportlab"
+    with fitz.open(output) as doc:
+        page = doc[page_index]
+        assert (page.rect.width, page.rect.height) == pytest.approx(dimensions)
+        lines = [line for block in page.get_text("dict")["blocks"]
+                 for line in block.get("lines", [])
+                 if any("一" <= char <= "鿿" for span in line["spans"] for char in span["text"])]
+        assert lines
+        matrix = page.rotation_matrix
+        for line in lines:
+            dx, dy = line["dir"]
+            assert (dx * matrix.a + dy * matrix.c,
+                    dx * matrix.b + dy * matrix.d) == pytest.approx((1, 0))
+            box = fitz.Rect(line["bbox"]) * matrix
+            left, top = (200 if mode == "sidebyside" else 0, 300 if mode == "updown" else 0)
+            assert fitz.Rect(left, top, page.rect.width, page.rect.height).contains(box)
 
 def test_bilingual_doubles_pages(sample_path, tmp_path):
     out = tmp_path / "bi.pdf"

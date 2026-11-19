@@ -9,9 +9,8 @@
 译文质量自检、持久化翻译缓存、多翻译服务（任意 OpenAI 兼容接口）。
 
 > **使用者请看外层的《使用说明.html》**（双击浏览器打开）。
-> **想快速了解项目现状与下一步 → `docs/项目总览.md`**（现状快照 + 遗留问题
-> + 未来任务排序）。**版本区别与每步优化 → 外层 `CHANGELOG.md`**。本文件面向
-> 开发/维护者，讲架构与工程约定；完整开发史见 `docs/交接说明_HANDOFF.md`，
+> **版本区别与每步优化 → 外层 `CHANGELOG.md`**。早期项目快照与文档索引见
+> `docs/项目总览.md`。本文件面向开发和维护人员，完整开发史见 `docs/交接说明_HANDOFF.md`，
 > 路线全景见 `docs/未来路线图.md`。
 
 ## 快速开始（开发者）
@@ -20,7 +19,7 @@
 py -m pip install -r requirements.txt     # 依赖（含 OCR/DOCX；文件对话框用自带 tkinter）
 py webui.py                               # 【正式】原生应用窗口（pywebview）
 py webui.py --browser                     # 同一界面，改用系统浏览器（调试用）
-py -m pytest tests -q                     # 测试套件（381 项）
+py -m pytest tests -q                     # 回归测试
 py run_gui.py                             # 备用 tkinter 界面（已冻结，勿加新功能）
 py translate_cli.py "论文.pdf" --mock     # 离线跑通版式（不花 token）
 py translate_cli.py "论文.pdf" --pages 2  # 真实试译前 2 页
@@ -36,18 +35,17 @@ py samples/make_scanned.py                # 生成扫描版样张 → 回归 OCR
 ## 架构（数据流）
 
 ```
-解析 pdf_parser ──► 翻译 translator ──► 重排 layout ──► 写回 pdf_writer_fitz / pdf_writer
+解析 pdf_parser ──► 共享翻译阶段 ──► 重排 layout ──► 写回 pdf_writer_fitz / pdf_writer
    │                    │                                        │
    ├ 分栏/分行/分段      ├ 批量+并发+重试+失败降级                 ├ fitz：redaction 精确抹除
    ├ 行内公式 ⟦Fn⟧ 保护  ├ 术语库注入 + 全文上下文                 │        + 公式矢量回贴
    ├ 加粗/颜色→标题层级  ├ 持久化缓存 transcache                  ├ reportlab：白底覆盖（兜底）
    ├ 参考文献区免译保排  ├ 占位符校验/强化重试                     ├ 共享重排：避障/禁则/两端
    ├ 扫描页 OCR 回灌     └ 译后 pangu 加空格                      │   对齐/向下扩展/缩号
-   └ 版面模型(可选)                                              └ 双语前后页 / 左右对照
+   └ 版面模型(可选)                                              └ 双语前后页 / 左右 / 上下
 ```
 
-编排在 `pipeline.translate_pdf`：跨栏断句配对成翻译单元 → 成本预估 → 翻译 →
-无中文译文的块保留原排版 → 选后端写回（PyMuPDF 失败自动回退 reportlab）。
+桌面界面和 CLI 经 `pipeline.translate_document` 分派格式，`document_translation.py` 统一处理术语准备、成本预估、批次进度、取消和译文判定。各格式负责自己的解析和写回。PDF 仍通过 `pipeline.translate_pdf` 配对跨栏续段，保留未翻译块的原排版，再选择回填后端。
 
 ## 模块一览
 
@@ -57,7 +55,7 @@ py samples/make_scanned.py                # 生成扫描版样张 → 回归 OCR
 | `src/ocr.py` | 扫描页 OCR（RapidOCR，离线）；竖排字过滤、方向分类器关闭 |
 | `src/layout_model.py` | 可选版面模型（DocLayout-YOLO onnx）：表格/图区/独立公式 |
 | `src/translator.py` | DeepSeek/OpenAI 兼容客户端；批量并发；缓存；失败降级；Mock |
-| `src/transcache.py` | 持久化翻译缓存（cache/translations.json，键含模型/领域/上下文） |
+| `src/transcache.py` | 持久缓存。按端点、模型、翻译设置、上下文和该段命中的术语区分结果 |
 | `src/glossary.py` | 术语库加载与注入（整词/长短语优先）；**全文术语自动抽取** |
 | `src/layout.py` | 共享重排引擎：断行/禁则/逐行避障/向下扩展/缩号/两端对齐 |
 | `src/pdf_writer_fitz.py` | 【首选】精确抹除+CJK 嵌入+公式矢量回贴+双语拼页 |
@@ -69,30 +67,36 @@ py samples/make_scanned.py                # 生成扫描版样张 → 回归 OCR
 | `src/quality.py` | 译文质量自检（截断/啰嗦/数字错漏/元话语/重复退化） |
 | `src/metrics.py` | 版面保真量化评测（BIoU + UTB），改排版内核前后纵向自比 |
 | `src/languages.py` | 多语言注册中心（语言表/目标语判定/长度带/模型推荐） |
-| `src/pipeline.py` | 编排；格式分派；跨栏配对；成本预估；后端选择与回退 |
+| `src/pipeline.py` | 格式分派、输出路径、PDF 跨栏配对及后端选择 |
+| `src/document_translation.py` | 各格式共用的翻译阶段及服务连接检查 |
 | `src/gui.py` | tkinter 界面（服务预设/领域/试译/三种输出模式） |
-| `src/config.py` | 配置加载/保存（ROOT = src/ 上一级） |
+| `src/config.py` | 配置加载与保存。显式参数、保存的设置、环境变量、默认值依次生效 |
 
 ## 目录结构
 
 ```
-Translation/                       # 外层 = 用户桌面工作区
-├─ 启动论文翻译.bat                # 【唯一入口】起本地服务并打开浏览器
+Translation/
+├─ 启动论文翻译.bat/.command       # Windows、macOS/Linux 源码入口
 ├─ 使用说明.html                   # 用户手册
+├─ 文档/
+│  ├─ 原文/                       # 本地论文与真实回归基准，Git 忽略
+│  └─ 译文/                       # 同层级的默认输出，Git 忽略
 └─ 程序/
    ├─ webui.py                     # 【正式界面】网页版本地服务（标准库 HTTP，仅 127.0.0.1）
    ├─ web/                         # 前端：index.html + css/js + themes/（皮肤包）
    ├─ run_gui.py + src/gui.py      # 【已冻结】tkinter 备用界面，入口 备用-经典界面.bat
    ├─ translate_cli.py / selftest_backend.py
    ├─ 备用-经典界面.bat / 自测-PyMuPDF.bat
-   ├─ requirements.txt / config.json(含Key) / config.example.json
+   ├─ requirements.txt / config.example.json
+   ├─ data/                        # 源码版的私有数据，Git 忽略
+   │  ├─ config.json               # 设置、服务与 API Key
+   │  ├─ cache/translations.json    # 翻译缓存
+   │  ├─ models/                   # 可选版面模型
+   │  └─ selftest_out/             # 自测输出
    ├─ glossary/cs_terms.csv        # 术语库（可编辑）
-   ├─ models/…onnx                 # 版面模型（删除即关闭该增强）
-   ├─ cache/translations.json      # 翻译缓存（删除即重新计费）
    ├─ fonts/                       # （可选）思源字体，自动嵌入
    ├─ samples/make_sample.py / make_scanned.py + 样张
-   ├─ selftest_out/                # 自测输出
-   ├─ docs/项目总览.md             # 【入口】现状快照 + 遗留问题 + 未来任务快照
+   ├─ docs/项目总览.md             # 早期项目快照和文档索引
    ├─ docs/后续规划.md             # 【规划】v1.0 后的六大主题 + 推进顺序
    ├─ docs/交接说明_HANDOFF.md     # 完整开发史/算法细节/已知限制
    ├─ docs/前端设计.md             # 网页前端架构（分层/皮肤契约/API/扩展路线）
@@ -105,7 +109,7 @@ Translation/                       # 外层 = 用户桌面工作区
 ## 打包发布（build.py）
 
 ```bash
-py build.py                     # 完整版（含 OCR）→ release/v1.0.0-full/
+py build.py                     # 完整版（含 OCR）→ release/v<版本>-full/
 py build.py --profile lite      # 精简版（无 OCR，体积小很多）
 py build.py --set-version 1.1.0 # 改版本号后再构建
 py build.py --zip               # 额外产出 zip
@@ -137,6 +141,8 @@ py build.py --clean             # 清理中间产物（只动 build/，不动 re
 - **图标自动生成**：从皮肤里的原创吉祥物 SVG 渲染成多尺寸 `.ico`，无需美术资源。
 - **路径隔离**（`src/paths.py`）：只读资源走 `sys._MEIPASS`；配置/缓存/模型/
   字体写到 **exe 同级 `data/`**（便携），该处不可写时退回 `%APPDATA%`。
+  源码版优先使用 `程序/data/`。配置、缓存和模型还在旧位置时可继续读取，逐项搬入新目录即可。
+  新缓存键区分翻译端点、设置和段落相关术语。旧缓存记录保留，用旧键保存的段落再次翻译时会重新请求。
   ⚠️ 用户数据绝不能落在 `_MEIPASS`——那是临时目录，退出即删。
   改程序名时**必须同步加目录迁移**（`_adopt_legacy_dir`）：老用户的 Key 和
   花过钱的翻译缓存都按旧名存着，`paths.APP_NAME` 因此故意不从 `version.py` 取。
@@ -165,7 +171,8 @@ fetch、组件间经 store 通信；将来云端化只需改 `api.js` 的 BASE�
 ## 测试
 
 - **一键自测**：双击 `自测-PyMuPDF.bat`——Mock 跑 15 页真实论文、校验页数/
-  文字层、导出前后对比 PNG 到 `selftest_out/`。
+  文字层、导出前后对比 PNG 到 `data/selftest_out/`。真实基准放在
+  `文档/原文/`，也可用 `PAPER_TRANSLATOR_TEST_PAPER` 指定路径。
 - **版面保真量化**：`py -m src.metrics 原文.pdf 译文.pdf`（只对 `translated`
   模式有意义）。给两个数：**BIoU**（原文与译文版面元素的归一化 IoU）与
   **UTB**（仍是源语言的正文块数）。用法是**纵向自比**——同一文档改动前后各跑

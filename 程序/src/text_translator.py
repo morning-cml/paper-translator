@@ -17,13 +17,19 @@ PDF 那套公式占位符机制，于是翻译端既有的"提示词保护 + 译
 """
 from __future__ import annotations
 
-import contextvars
+import codecs
 import re
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .document_translation import TranslationRun, text_context
+from .languages import should_translate_text
+from .paths import atomic_output
+
 PLACEHOLDER_FMT = "⟦F{}⟧"
+_PLACEHOLDER = re.compile(r"⟦F(\d+)⟧")
 
 # 链接/图片：**左右两侧的结构符都要保护，中间的显示文字留给翻译**。
 # 只保护右半 "](url)" 是不够的——模型会把孤零零的 "[" 当噪声删掉，
@@ -41,6 +47,7 @@ _INLINE_PATTERNS = [
     re.compile(r"https?://\S+"),             # 裸 URL
     re.compile(r"\$[^$\n]{1,80}\$"),         # 行内数学
     re.compile(r"\{[#.][^}\n]*\}"),          # 属性块 {#id .class}
+    re.compile(r"\\\|"),                     # Markdown 表格里的转义竖线
 ]
 
 # ---- 结构前缀（保留，其后内容可译）----
@@ -52,8 +59,9 @@ _PREFIX_RE = re.compile(
     r"|\d+[.)]\s+"               # 有序列表
     r"))(.*)$")
 
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$")
+_TABLE_PIPE = re.compile(r"\\.|(\|)")
 _REF_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:\s*\S+")
 _ATX_TRAIL_RE = re.compile(r"\s+#+\s*$")
 _SRT_TIME_RE = re.compile(r"^\s*[\d:,.]+\s*-->\s*[\d:,.]+")
@@ -75,9 +83,12 @@ class Seg:
         if self.kind == "raw":
             return self.body
         out = self.translation if self.translation else self.body
-        for idx, original in self.holes.items():
-            out = out.replace(PLACEHOLDER_FMT.format(idx), original)
-        return self.prefix + out + self.suffix
+        tokens = {PLACEHOLDER_FMT.format(idx): value for idx, value in self.holes.items()}
+        return self.prefix + _restore(out, tokens) + self.suffix
+
+
+def _restore(text: str, tokens: Dict[str, str]) -> str:
+    return _PLACEHOLDER.sub(lambda match: tokens.get(match[0], match[0]), text) if tokens else text
 
 
 def _protect(text: str) -> Tuple[str, Dict[int, str]]:
@@ -87,13 +98,20 @@ def _protect(text: str) -> Tuple[str, Dict[int, str]]:
     结构同样不受损。
     """
     holes: Dict[int, str] = {}
+    tokens: Dict[str, str] = {}
+    literal = {m[0] for m in _PLACEHOLDER.finditer(text)}
     n = 0
 
     def take(s: str) -> str:
         nonlocal n
         n += 1
-        holes[n] = s
-        return PLACEHOLDER_FMT.format(n)
+        token = PLACEHOLDER_FMT.format(n)
+        while token in literal:
+            n += 1
+            token = PLACEHOLDER_FMT.format(n)
+        # 代码、公式等外层保护可以包住先前保护的链接符号。
+        holes[n] = tokens[token] = _restore(s, tokens)
+        return token
 
     # 1) 链接/图片：左右结构符各占一个占位符，中间显示文字保持可译
     def link_repl(m):
@@ -108,21 +126,6 @@ def _protect(text: str) -> Tuple[str, Dict[int, str]]:
     for pat in _INLINE_PATTERNS:
         text = pat.sub(lambda m: take(m.group(0)), text)
     return text, holes
-
-
-# 目标语上下文：翻译时由 translate_text_file 设定，供解析期判"是否已是目标语"
-_target_ctx: "contextvars.ContextVar[str]" = contextvars.ContextVar(
-    "target_code", default="zh")
-
-
-def _worth_translating(text: str) -> bool:
-    from .languages import looks_like
-    t = re.sub(r"⟦F\d+⟧", "", text or "").strip()
-    if len(t) < 2:
-        return False
-    if looks_like(t, _target_ctx.get()):
-        return False                       # 已是目标语（B5：按目标语判定，非写死中文）
-    return sum(c.isalpha() for c in t) >= 2   # 含任意脚本字母即可译（源可为中/日/俄…）
 
 
 def _split_lines(text: str) -> Tuple[List[str], bool]:
@@ -148,10 +151,10 @@ def _finalize(segs: List[Seg], trailing_nl: bool) -> List[Seg]:
 
 
 def _mk_text_seg(content: str, prefix: str = "", suffix: str = "",
-                 inline: bool = False) -> Seg:
+                 inline: bool = False, *, target_code: str = "zh",
+                 source_code: str = "auto") -> Seg:
     masked, holes = _protect(content)
-    kind = "text" if _worth_translating(masked) else "raw"
-    if kind == "raw":
+    if not should_translate_text(_PLACEHOLDER.sub("", masked), target_code, source_code):
         return Seg("raw", prefix + content + suffix)
     return Seg("text", masked, prefix=prefix, suffix=suffix, holes=holes,
                inline=inline)
@@ -161,17 +164,28 @@ def _mk_text_seg(content: str, prefix: str = "", suffix: str = "",
 # Markdown
 # ---------------------------------------------------------------------------
 
-def _parse_markdown(text: str) -> List[Seg]:
+def _split_table_row(line: str) -> List[str]:
+    cells = []
+    start = 0
+    for match in _TABLE_PIPE.finditer(line):
+        if match[1]:
+            cells.append(line[start:match.start()])
+            start = match.end()
+    return cells + [line[start:]]
+
+
+def _parse_markdown(text: str, *, target_code: str = "zh",
+                    source_code: str = "auto") -> List[Seg]:
+    make_segment = partial(_mk_text_seg, target_code=target_code, source_code=source_code)
     lines, trailing_nl = _split_lines(text)
     segs: List[Seg] = []
     buf: List[str] = []          # 待合并的正文行
     i, n = 0, len(lines)
-    in_fence = False
     fence_mark = ""
 
     def flush():
         if buf:
-            segs.append(_mk_text_seg(" ".join(s.strip() for s in buf)))
+            segs.append(make_segment(" ".join(s.strip() for s in buf)))
             segs.append(Seg("raw", "\n"))
             buf.clear()
 
@@ -189,16 +203,12 @@ def _parse_markdown(text: str) -> List[Seg]:
         stripped = line.strip()
 
         fence = _FENCE_RE.match(line)
-        if fence:
+        if fence_mark or fence:
             flush()
-            if not in_fence:
-                in_fence, fence_mark = True, fence.group(1)
-            elif stripped.startswith(fence_mark):
-                in_fence = False
-            segs.append(Seg("raw", line + "\n"))
-            i += 1
-            continue
-        if in_fence:
+            if not fence_mark:
+                fence_mark = fence[1]
+            elif fence and fence[1].startswith(fence_mark) and not fence[2].strip():
+                fence_mark = ""
             segs.append(Seg("raw", line + "\n"))
             i += 1
             continue
@@ -213,16 +223,16 @@ def _parse_markdown(text: str) -> List[Seg]:
             continue
 
         # 表格数据行：逐单元格翻译，竖线结构原样
-        if stripped.startswith("|") and stripped.count("|") >= 2:
+        cells = _split_table_row(line) if stripped.startswith("|") else []
+        if len(cells) >= 3:
             flush()
-            parts = line.split("|")
-            for k, cell in enumerate(parts):
+            for k, cell in enumerate(cells):
                 if k:
                     segs.append(Seg("raw", "|"))
                 if cell.strip():
                     lead = cell[:len(cell) - len(cell.lstrip())]
                     trail = cell[len(cell.rstrip()):]
-                    segs.append(_mk_text_seg(cell.strip(), prefix=lead,
+                    segs.append(make_segment(cell.strip(), prefix=lead,
                                              suffix=trail, inline=True))
                 else:
                     segs.append(Seg("raw", cell))
@@ -238,7 +248,7 @@ def _parse_markdown(text: str) -> List[Seg]:
             t = _ATX_TRAIL_RE.search(content)   # 闭合式标题 "## 标题 ##"
             if t and prefix.lstrip().startswith("#"):
                 trail, content = t.group(0), content[:t.start()]
-            segs.append(_mk_text_seg(content, prefix=prefix, suffix=trail))
+            segs.append(make_segment(content, prefix=prefix, suffix=trail))
             segs.append(Seg("raw", "\n"))
             i += 1
             continue
@@ -254,13 +264,14 @@ def _parse_markdown(text: str) -> List[Seg]:
 # 纯文本
 # ---------------------------------------------------------------------------
 
-def _parse_txt(text: str) -> List[Seg]:
+def _parse_txt(text: str, *, target_code: str = "zh", source_code: str = "auto") -> List[Seg]:
     segs: List[Seg] = []
     buf: List[str] = []
 
     def flush():
         if buf:
-            segs.append(_mk_text_seg(" ".join(s.strip() for s in buf)))
+            segs.append(_mk_text_seg(" ".join(s.strip() for s in buf),
+                                     target_code=target_code, source_code=source_code))
             segs.append(Seg("raw", "\n"))
             buf.clear()
 
@@ -279,14 +290,15 @@ def _parse_txt(text: str) -> List[Seg]:
 # SRT 字幕
 # ---------------------------------------------------------------------------
 
-def _parse_srt(text: str) -> List[Seg]:
+def _parse_srt(text: str, *, target_code: str = "zh", source_code: str = "auto") -> List[Seg]:
     """只翻字幕文字；序号与时间轴原样保留。"""
     segs: List[Seg] = []
     buf: List[str] = []
 
     def flush():
         if buf:
-            segs.append(_mk_text_seg(" ".join(s.strip() for s in buf)))
+            segs.append(_mk_text_seg(" ".join(s.strip() for s in buf),
+                                     target_code=target_code, source_code=source_code))
             segs.append(Seg("raw", "\n"))
             buf.clear()
 
@@ -308,12 +320,13 @@ PARSERS = {".md": _parse_markdown, ".markdown": _parse_markdown,
 
 def _read(path: str) -> str:
     raw = Path(path).read_bytes()
-    for enc in ("utf-8-sig", "utf-8", "gbk", "latin-1"):
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16")
+    for enc in ("utf-8-sig", "gbk", "latin-1"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", errors="replace")
 
 
 # ---------------------------------------------------------------------------
@@ -330,24 +343,14 @@ def translate_text_file(
     progress: Optional[Callable[[str, float], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
 ) -> dict:
-    from .glossary import Glossary
-    from .pipeline import (CancelledError, _estimate_line, _maybe_pangu,
-                           _translated, build_doc_glossary, make_translator)
-
-    def report(msg: str, frac: float):
-        if progress:
-            progress(msg, max(0.0, min(1.0, frac)))
-
-    def check_cancel():
-        if should_cancel and should_cancel():
-            raise CancelledError("已取消。")
-
+    run = TranslationRun(cfg, translator=translator, glossary=glossary, mock=mock,
+                         progress=progress, should_cancel=should_cancel)
+    report = run.report
     ext = Path(input_path).suffix.lower()
     parser = PARSERS.get(ext, _parse_txt)
 
-    check_cancel()
+    run.check_cancel()
     report("正在解析文档…", 0.03)
-    _target_ctx.set(getattr(cfg, "target_lang", "zh") or "zh")  # 供解析期判目标语
     text = _read(input_path)
     # 行尾风格随源文件：解析器内部一律按 LF 走，写回时再还原成原样。不做这一步
     # 的话，CRLF 源文件（Windows 上的 .srt/.txt/.md 常态）译出来是**混合行尾**
@@ -356,40 +359,18 @@ def translate_text_file(
     crlf = "\r\n" in text
     if crlf:
         text = text.replace("\r\n", "\n")
-    segs = parser(text)
+    segs = parser(text, target_code=cfg.target_lang or "zh", source_code=cfg.source_lang)
     units = [s for s in segs if s.kind == "text"]
     texts = [s.body for s in units]
     report(f"共 {len(texts)} 个待译片段", 0.08)
 
-    if glossary is None:
-        glossary = Glossary.load(cfg.resolved_glossary_path())
-    if translator is None:
-        head = texts[0][:150] if texts else ""
-        body = next((t for t in texts if len(t) > 300), "")
-        ctx = head + (("\n摘要节选：" + body[:250]) if body else "")
-        translator = make_translator(cfg, mock=mock, doc_context=ctx)
-    glossary = build_doc_glossary(translator, texts, glossary, cfg, report)
-    if texts and not mock:
-        try:
-            report(_estimate_line(translator, texts, cfg), 0.09)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def tcb(done: int, total: int):
-        check_cancel()
-        report(f"正在翻译… 第 {done}/{total} 批",
-               0.10 + 0.80 * (done / max(total, 1)))
-
     n_done = 0
     if texts:
-        results = [_maybe_pangu(t, cfg) for t in
-                   translator.translate_texts(texts, glossary, tcb,
-                                              should_cancel=should_cancel)]
-        check_cancel()
-        bilingual = getattr(cfg, "output_mode", "translated") != "translated"
+        results = run.translate(texts, text_context(texts))
+        bilingual = cfg.output_mode != "translated"
         for seg, tr in zip(units, results):
-            if not _translated(seg.body, tr, cfg):
-                continue                       # 模型原样退回 → 保留原文
+            if tr is None:
+                continue
             if seg.inline:
                 # 表格单元格：模型偶尔输出的换行与裸竖线同样会拆碎整张表
                 tr = re.sub(r"(?<!\\)\|", r"\\|", re.sub(r"\s*\n\s*", " ", tr))
@@ -398,17 +379,6 @@ def translate_text_file(
             seg.translation = (seg.body + sep + tr) if bilingual else tr
             n_done += 1
 
-        hits = getattr(translator, "cache_hits", 0)
-        if hits:
-            report(f"持久缓存命中 {hits} 段，未重复计费", 0.94)
-        failed = getattr(translator, "failed_texts", 0)
-        if failed:
-            report(f"注意：{failed} 段因网络/服务错误未翻译，已保留原文——"
-                   "重新运行即可补齐", 0.94)
-        flags = getattr(translator, "quality_flags", 0)
-        if flags:
-            report(f"译文自检：{flags} 段发现异常，"
-                   f"重译修正 {getattr(translator, 'quality_fixed', 0)} 段", 0.94)
     else:
         report("文档中未找到可翻译的文字", 0.9)
 
@@ -416,10 +386,11 @@ def translate_text_file(
     out = "".join(s.render() for s in segs)
     if crlf:
         out = out.replace("\n", "\r\n")   # 还原源文件的行尾风格
-    from .paths import atomic_output
+    run.check_cancel()
     with atomic_output(output_path) as _out:
         Path(_out.tmp).write_text(out, encoding="utf-8", newline="")
+        run.check_cancel()
     report("完成", 1.0)
     return {"pages": 0, "blocks": n_done, "output": _out.path,
-            "mode": getattr(cfg, "output_mode", "translated"),
+            "mode": cfg.output_mode,
             "backend": ext.lstrip(".") or "text"}

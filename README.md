@@ -103,7 +103,7 @@ git clone https://github.com/morning-cml/paper-translator.git
 cd paper-translator/程序
 py -m pip install -r requirements.txt
 py webui.py                                # 启动（原生应用窗口）
-py -m pytest -q                            # 测试套件（381 项）
+py -m pytest tests -q                      # 回归测试
 py translate_cli.py "论文.pdf" --mock      # 离线跑通版式，不花 token
 ```
 
@@ -117,6 +117,12 @@ py build.py --list                         # 查看已构建版本
 
 **架构与模块说明 → [`程序/README.md`](程序/README.md)**
 
+### 本地工作区
+
+源码工作区的论文放进 `文档/原文/`。默认输出会写到 `文档/译文/`，并保留相同的子目录结构。工作区外的文件默认仍在原文件同目录生成译文，也可在界面或 CLI 指定输出位置。见[本地文档说明](文档/README.md)。
+
+源码版的配置、缓存、可选版面模型和自测结果统一放在 `程序/data/`。升级后仍可读取旧位置的本地数据。用户文档和本地数据都由 Git 忽略。
+
 ---
 
 ## 文档
@@ -124,7 +130,7 @@ py build.py --list                         # 查看已构建版本
 | 文档 | 读者 | 内容 |
 |---|---|---|
 | [`程序/README.md`](程序/README.md) | 开发者 | 架构、模块表、打包、测试、工程约定 |
-| [`程序/docs/项目总览.md`](程序/docs/项目总览.md) | 全体 | 现状快照 + 遗留问题 + 未来任务排序 |
+| [`程序/docs/项目总览.md`](程序/docs/项目总览.md) | 全体 | 早期项目快照与文档索引 |
 | [`程序/docs/Mac使用说明.md`](程序/docs/Mac使用说明.md) | Mac 用户 | 在 Mac 上第一次打开 `.app` 的放行步骤 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 全体 | 每个版本相比上一版新增了什么 |
 | [`程序/docs/后续规划.md`](程序/docs/后续规划.md) | 决策者 | 六大主题逐项标价值/工作量/风险 |

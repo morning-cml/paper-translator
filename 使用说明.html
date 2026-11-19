@@ -54,8 +54,8 @@ DeepSeek，也可用本地免费模型）。</p>
 满意后改回 0 翻整篇——已试译的部分有缓存，<b>不会重复收费</b>。</div>
 
 <h2>二、翻译好的文件在哪？</h2>
-<p>默认生成在<b>原文件的同一个文件夹</b>（也可在界面里指定输出文件夹），
-文件名规则：</p>
+<p>源码工作区里，<b>文档/原文/</b> 下的文件默认译到 <b>文档/译文/</b>，保留相同的子文件夹。
+其他文件默认在原文件同目录生成译文。界面也可以指定输出文件夹。</p>
 <table>
 <tr><th>输出模式</th><th>生成文件名</th><th>适合什么时候用</th></tr>
 <tr><td>纯中文</td><td><code>原名_translation.pdf</code></td>
@@ -155,13 +155,14 @@ console.volcengine.com/ark 申请，模型需先在控制台开通）、<b>OpenA
 <h2>七、文件夹里都是什么？哪些能删？</h2>
 <table>
 <tr><th>位置</th><th>是什么</th><th>能删吗</th></tr>
-<tr><td><span class="path">启动论文翻译.bat</span></td><td>唯一入口，双击启动</td><td><b>别删</b></td></tr>
+<tr><td><span class="path">启动论文翻译.bat</span></td><td>Windows 源码入口，双击启动</td><td><b>别删</b></td></tr>
 <tr><td><span class="path">使用说明.html</span></td><td>本说明</td><td>可删</td></tr>
 <tr><td><span class="path">程序\</span></td><td>程序本体（代码、配置、术语库、模型）</td><td><b>别删、别改名</b></td></tr>
-<tr><td><span class="path">程序\config.json</span></td><td>你的设置（含 API Key，勿外传）</td><td>删了要重填设置</td></tr>
-<tr><td><span class="path">程序\cache\</span></td><td>翻译缓存</td><td>可删；删后重译要重新计费</td></tr>
-<tr><td><span class="path">程序\models\</span></td><td>版面分析模型（识别表格/图区）</td><td>可删；删后该增强自动关闭，其余功能不受影响</td></tr>
-<tr><td><span class="path">程序\selftest_out\</span></td><td>自测输出的对比图</td><td>可删</td></tr>
+<tr><td><span class="path">文档\原文\</span>、<span class="path">文档\译文\</span></td><td>本地原文和译文</td><td>按需保留</td></tr>
+<tr><td><span class="path">程序\data\config.json</span></td><td>你的设置（含 API Key，勿外传）</td><td>删了要重填设置</td></tr>
+<tr><td><span class="path">程序\data\cache\</span></td><td>翻译缓存</td><td>可删。删后重译会重新计费</td></tr>
+<tr><td><span class="path">程序\data\models\</span></td><td>版面分析模型（识别表格/图区）</td><td>可删。删后关闭此增强</td></tr>
+<tr><td><span class="path">程序\data\selftest_out\</span></td><td>自测输出的对比图</td><td>可删</td></tr>
 <tr><td><span class="path">程序\docs\</span></td><td>开发文档（交接说明、任务清单）</td><td>建议保留</td></tr>
 </table>
 

@@ -106,11 +106,44 @@ def test_pending_texts_reflects_cache(tmp_path, gloss, texts):
     cache_file = tmp_path / "c.json"
     t = StubTranslator(batch_size=4, persist=TransCache(cache_file),
                        cache_scope="s")
-    assert len(t.pending_texts(texts)) == len(texts)
+    assert len(t.pending_texts(texts, gloss)) == len(texts)
     t.translate_texts(texts, gloss)
     t2 = StubTranslator(batch_size=4, persist=TransCache(cache_file),
                         cache_scope="s")
-    assert t2.pending_texts(texts) == [], "全命中时预估应显示零请求"
+    assert t2.pending_texts(texts, gloss) == [], "全命中时预估应显示零请求"
+
+
+def test_term_edit_invalidates_only_matching_segments(tmp_path):
+    cache_file = tmp_path / "c.json"
+    texts = ["A neural network learns from data.", "The second result is unchanged."]
+    before = Glossary({"neural network": "神经网路"})
+    after = Glossary({"neural network": "神经网络", "unrelated term": "无关术语"})
+    first = StubTranslator(persist=TransCache(cache_file))
+    assert first.translate_texts(texts, before) == ["译" + text for text in texts]
+
+    second = StubTranslator(persist=TransCache(cache_file))
+    assert second.pending_texts(texts, after) == texts[:1]
+    assert second.translate_texts(texts, after) == ["译" + text for text in texts]
+    assert second.cache_hits == 1
+    assert second.pending_texts(texts, after) == []
+    assert second.pending_texts(texts, before) == []
+
+
+def test_service_endpoint_and_thinking_separate_model_cache(tmp_path, monkeypatch):
+    from src import paths
+    from src.config import Config
+    from src.pipeline import make_translator
+
+    monkeypatch.setattr(paths, "user_path", lambda *parts: tmp_path.joinpath(*parts))
+    a = make_translator(Config(api_key="test", base_url="https://provider-a.example/v1"))
+    same_endpoint = make_translator(Config(
+        api_key="test", base_url="https://provider-a.example/v1/"))
+    b = make_translator(Config(api_key="test", base_url="https://provider-b.example/v1"))
+    fast = make_translator(Config(
+        api_key="test", base_url="https://provider-a.example/v1", thinking=False))
+    assert a.cache_scope == same_endpoint.cache_scope
+    assert a.cache_scope != b.cache_scope
+    assert a.cache_scope != fast.cache_scope
 
 
 # ---------------- 缓存自愈：坏缓存丢弃重译 / 强制刷新 ----------------
@@ -170,6 +203,37 @@ def test_cancel_midway_leaves_rest_untranslated(gloss):
     out = t.translate_texts([f"p{i}" for i in range(20)], gloss,
                             should_cancel=lambda: flip["on"])
     assert t.calls < 20, "取消后不应把 20 批全部翻完"
+
+
+def test_cancel_does_not_wait_for_an_inflight_request(gloss):
+    import threading
+
+    started = threading.Event()
+    cancelled = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    output = []
+
+    class Slow(StubTranslator):
+        def _translate_batch(self, batch, gb):
+            started.set()
+            release.wait(5)
+            return super()._translate_batch(batch, gb)
+
+    def run():
+        output.extend(Slow().translate_texts(["source"], gloss, should_cancel=cancelled.is_set))
+        finished.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert started.wait(3)
+        cancelled.set()
+        assert finished.wait(2)
+        assert output == ["source"]
+    finally:
+        release.set()
+        thread.join(3)
 
 
 # ---------------------------------------------------------------------------

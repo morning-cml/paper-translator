@@ -12,7 +12,7 @@ import json
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Callable, List, Optional
 
 import requests
@@ -66,6 +66,11 @@ class BaseTranslator:
     def _persist_key(self, text: str) -> str:
         from .transcache import TransCache
         return TransCache.make_key(self.cache_scope, text)
+
+    def _segment_key(self, text: str, glossary: Optional[Glossary]) -> str:
+        # 仅比较此段命中的译名，修改无关术语时仍能用缓存。
+        terms = glossary.prompt_block([text]) if glossary is not None else ""
+        return self._persist_key(json.dumps([text, terms], ensure_ascii=False))
 
     # 子类若能一次性译出术语表则置 True（Mock 与纯本地实现不支持）
     supports_terms = False
@@ -139,7 +144,7 @@ class BaseTranslator:
     def _translate_batch(self, batch: List[str], glossary_block: str) -> List[str]:
         raise NotImplementedError
 
-    def _cache_lookup(self, text: str) -> Optional[str]:
+    def _cache_lookup(self, text: str, key: str) -> Optional[str]:
         """持久缓存命中值——但**占位符必须仍与原文一致**才采纳。
 
         缓存损坏（手工误改、旧版本写入、磁盘半写）时，返回的译文可能公式占位符
@@ -148,22 +153,17 @@ class BaseTranslator:
         """
         if self.persist is None or self.cache_refresh:
             return None
-        hit = self.persist.get(self._persist_key(text))
-        if hit is not None and _ph_ok(text, hit):
-            return hit
-        return None
+        hit = self.persist.get(key)
+        return hit if isinstance(hit, str) and hit.strip() and _ph_ok(text, hit) else None
 
-    def pending_texts(self, texts: List[str]) -> List[str]:
+    def pending_texts(self, texts: List[str], glossary: Optional[Glossary] = None) -> List[str]:
         """去重并剔除内存/持久缓存命中后，真正需要请求的段（供成本预估）。"""
-        unique = list(dict.fromkeys(texts))
-        todo = []
-        for t in unique:
-            if t in self._cache:
-                continue
-            if self._cache_lookup(t) is not None:
-                continue
-            todo.append(t)
-        return todo
+        pending = []
+        for text in dict.fromkeys(texts):
+            key = self._segment_key(text, glossary)
+            if (self.cache_refresh or key not in self._cache) and self._cache_lookup(text, key) is None:
+                pending.append(text)
+        return pending
 
     def translate_texts(
         self,
@@ -173,18 +173,20 @@ class BaseTranslator:
         should_cancel: Optional[Callable[[], bool]] = None,
     ) -> List[str]:
         cancelled = should_cancel or (lambda: False)
-        # 去重（保留首次出现顺序）；先查内存缓存，再查持久缓存（T1，含占位符校验）
-        unique = list(dict.fromkeys(texts))
+        keys = {text: self._segment_key(text, glossary) for text in dict.fromkeys(texts)}
+        translations = {}
         todo = []
-        for t in unique:
-            if t in self._cache:
-                continue
-            hit = self._cache_lookup(t)
-            if hit is not None:
-                self._cache[t] = hit
-                self.cache_hits += 1
-                continue
-            todo.append(t)
+        for text, key in keys.items():
+            hit = None if self.cache_refresh else self._cache.get(key)
+            if hit is None:
+                hit = self._cache_lookup(text, key)
+                if hit is not None:
+                    self._cache[key] = hit
+                    self.cache_hits += 1
+            if hit is None:
+                todo.append(text)
+            else:
+                translations[text] = hit
         batches = [todo[i:i + self.batch_size] for i in range(0, len(todo), self.batch_size)]
         done = 0
         total = len(batches)
@@ -203,49 +205,40 @@ class BaseTranslator:
         if batches:
             ex = ThreadPoolExecutor(max_workers=self.max_workers)
             try:
-                futures = {ex.submit(run, b): b for b in batches}
-                for fut in as_completed(futures):
-                    if cancelled():
-                        break   # 立即停止收结果，剩余批交给 finally 里的取消
-                    batch = futures[fut]
-                    # T2 失败降级：单批彻底失败 → 本批各段回退原文并继续，
-                    # 绝不让 90% 进度的任务整体报废；失败段不写缓存，重跑可补。
-                    try:
-                        results = fut.result()
-                    except Exception:  # noqa: BLE001
-                        for src in batch:
-                            self._cache[src] = src
-                        self.failed_texts += len(batch)
+                pending = {ex.submit(run, batch): batch for batch in batches}
+                while pending and not cancelled():
+                    # 等待设上限，所有请求在途时，调用方也能及时响应取消。
+                    ready, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                    for future in ready:
+                        if cancelled():
+                            break
+                        batch = pending.pop(future)
+                        try:
+                            results = future.result()
+                        except Exception:  # 单批失败可重跑，其余批照常完成
+                            self.failed_texts += len(batch)
+                        else:
+                            if results is None:
+                                continue
+                            for src, translated in zip(batch, results):
+                                if not translated or not translated.strip() or translated == src:
+                                    continue
+                                key = keys[src]
+                                self._cache[key] = translations[src] = translated
+                                if self.persist is not None:
+                                    self.persist.put(key, translated)
+                            if self.persist is not None:
+                                self.persist.flush()
                         done += 1
                         if progress_cb:
                             progress_cb(done, total)
-                        continue
-                    if results is None:      # 启动前就已取消，从未翻译
-                        continue
-                    for src, final in zip(batch, results):
-                        if final is None:
-                            # 占位符强化重试后仍对不上：保留原文，公式位置
-                            # 绝不丢失；不写持久缓存（下次应重试）
-                            self._cache[src] = src
-                        else:
-                            self._store(src, final)
-                    if self.persist is not None:
-                        self.persist.flush()   # 每批落盘，中途崩溃不丢已译段
-                    done += 1
-                    if progress_cb:
-                        progress_cb(done, total)
             finally:
                 # wait=False + cancel_futures：不等在途请求跑完、丢弃未启动的批，
                 # 使取消立刻返回（Python 3.9+）。正常跑完时所有批已 done，无副作用。
                 ex.shutdown(wait=False, cancel_futures=True)
         if self.persist is not None:
             self.persist.flush()
-        return [self._cache.get(t, t) for t in texts]
-
-    def _store(self, src: str, tgt: str) -> None:
-        self._cache[src] = tgt
-        if self.persist is not None and tgt and tgt != src:
-            self.persist.put(self._persist_key(src), tgt)
+        return [translations.get(text, text) for text in texts]
 
 
 # ---------------------------------------------------------------------------

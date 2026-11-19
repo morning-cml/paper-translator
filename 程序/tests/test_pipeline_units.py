@@ -189,3 +189,11 @@ def test_parse_page_range_rejects_nonsense(spec):
 def test_empty_spec_is_not_an_error():
     from src.pipeline import parse_page_range
     assert parse_page_range("", 10) == set()
+
+
+def test_page_range_open_start_beyond_last_page_does_not_flip():
+    from src.pipeline import PageRangeError, parse_page_range
+
+    with pytest.raises(PageRangeError, match="一页都选不中"):
+        parse_page_range("100-", 4)
+    assert parse_page_range("1,100-", 4) == {0}

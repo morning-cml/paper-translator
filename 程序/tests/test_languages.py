@@ -17,6 +17,7 @@ def test_targets_and_sources():
 @pytest.mark.parametrize("src,tgt,code,expected", [
     ("Hello world foo", "你好世界", "zh", True),        # →中，有汉字
     ("Hello world foo", "Hello world foo", "zh", False),  # 未译（无汉字）
+    ("术语 API", "术语 API", "zh", False),                 # 含目标语的原样回退
     ("你好世界啊", "Hello world", "en", True),          # →英，与源不同
     ("NASA", "NASA", "en", False),                      # 专名回退（相同）
     ("robot", "こんにちは世界", "ja", True),             # →日，含假名
@@ -32,6 +33,12 @@ def test_is_translated_latin_echo_vs_translation():
     # 拉丁→拉丁：逐字回显视为未译；不同视为已译
     assert L.is_translated("Das Haus", "Das Haus", "en") is False
     assert L.is_translated("Das Haus", "The house", "en") is True
+
+
+def test_latin_script_does_not_identify_source_language():
+    assert L.should_translate_text("The study compared three methods", "fr", "en")
+    assert L.should_translate_text("Das Haus", "en", "auto")
+    assert not L.should_translate_text("The study compared three methods", "en", "en")
 
 
 # ---- 质量长度带随语言对变化 ----

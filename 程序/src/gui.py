@@ -29,7 +29,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from .config import load_config, save_config
 from .pipeline import (translate_pdf, check_connection, CancelledError,
-                       output_suffix)
+                       default_output_path)
 from .translator import TranslatorError
 
 MODELS = ["deepseek-v4-pro", "deepseek-v4-flash"]
@@ -207,7 +207,7 @@ class App:
         of.grid(row=6, column=1, columnspan=2, sticky="ew", **p)
         of.columnconfigure(1, weight=1)
         self.outloc_var = tk.StringVar(value="same")
-        ttk.Radiobutton(of, text="原文件同目录", value="same",
+        ttk.Radiobutton(of, text="默认位置", value="same",
                         variable=self.outloc_var).grid(row=0, column=0, sticky="w")
         ttk.Radiobutton(of, text="指定：", value="custom",
                         variable=self.outloc_var).grid(row=1, column=0, sticky="w")
@@ -337,15 +337,6 @@ class App:
         except Exception:
             pass
 
-    def _out_path(self, f):
-        stem = Path(f).stem
-        # 后缀规则与网页版/CLI 共用同一处（pipeline.output_suffix）。本地那份
-        # 硬编码的表漏了 "updown"——而 output_mode 是从 config.json 读来的，
-        # 用户在网页版选过上下对照后再开经典界面，文件名就会错标成纯译文。
-        suffix = output_suffix(self.mode_var.get(), ".pdf")
-        base = Path(f).parent if self.outloc_var.get() == "same" else Path(self.outdir_var.get())
-        return str(base / (stem + suffix + ".pdf"))
-
     # ---------------- 测试连接 ----------------
     def test_connection(self):
         if self.conn_thread and self.conn_thread.is_alive():
@@ -376,12 +367,11 @@ class App:
         if not mock and not self.key_var.get().strip():
             messagebox.showerror("错误", "请填写 DeepSeek API Key（或勾选离线测试模式）。")
             return
+        outdir = self.outdir_var.get().strip() if self.outloc_var.get() == "custom" else ""
         if self.outloc_var.get() == "custom":
-            d = self.outdir_var.get().strip()
-            if not d:
-                messagebox.showerror("错误", "请选择输出文件夹，或改为「原文件同目录」。")
+            if not outdir:
+                messagebox.showerror("错误", "请选择输出文件夹，或改为「默认位置」。")
                 return
-            Path(d).mkdir(parents=True, exist_ok=True)
 
         cfg = self._build_cfg()
         self._save_settings(cfg)
@@ -400,11 +390,12 @@ class App:
 
         def run():
             outs = []
+            reserved = {Path(path).resolve() for path in files}
             try:
                 for i, f in enumerate(files):
                     if self.cancel_event.is_set():
                         raise CancelledError()
-                    out = self._out_path(f)
+                    out = str(default_output_path(f, cfg.output_mode, outdir, reserved=reserved))
                     self.q.put(("log", f"[{i+1}/{n}] 开始：{Path(f).name}"))
 
                     def prog(msg, frac, i=i):
@@ -419,6 +410,7 @@ class App:
                     # 或过期的文件。
                     out = res.get("output") or out
                     outs.append(out)
+                    reserved.add(Path(out).resolve())
                     self.q.put(("log",
                                 f"[{i+1}/{n}] 完成：{Path(out).name}"
                                 f"（{res['pages']} 页 / {res['blocks']} 段）"))

@@ -6,7 +6,7 @@
 为什么 DOCX 比 PDF 简单得多：Word 自带段落与样式结构，不需要坐标重排——
 **按 run 就地替换文字，样式、编号、表格、图片位置天然保留**。
 
-覆盖范围：正文段落、表格（含嵌套）、页眉页脚、脚注（若存在）。
+覆盖范围：正文段落、表格（含嵌套）、页眉页脚。
 已知限制：超链接内的文字保持原文（python-docx 的 paragraph.runs 不含
 w:hyperlink 内的 run，读写口径保持一致才不会出现重复文字）。
 
@@ -16,6 +16,10 @@ from __future__ import annotations
 
 import copy
 from typing import Callable, List, Optional
+
+from .document_translation import TranslationRun, text_context
+from .languages import should_translate_text as _worth_translating
+from .paths import atomic_output
 
 
 class DocxUnsupported(Exception):
@@ -45,16 +49,6 @@ class _Unit:
         self.text = "".join(r.text for r in runs)
 
 
-def _worth_translating(text: str, target_code: str = "zh") -> bool:
-    from .languages import looks_like
-    t = (text or "").strip()
-    if len(t) < 2:
-        return False
-    if looks_like(t, target_code):
-        return False                      # 已是目标语（B5），不重复翻译
-    return sum(c.isalpha() for c in t) >= 2   # 任意脚本字母即可译
-
-
 def _iter_paragraphs(container, seen: set):
     """递归遍历容器内的段落（正文 → 表格 → 嵌套表格）。合并单元格会重复
     返回同一段落，需去重。
@@ -75,7 +69,7 @@ def _iter_paragraphs(container, seen: set):
                 yield from _iter_paragraphs(cell, seen)
 
 
-def _collect(doc, target_code: str = "zh") -> List[_Unit]:
+def _collect(doc, target_code: str = "zh", source_code: str = "auto") -> List[_Unit]:
     seen: set = set()
     containers = [doc]
     for section in doc.sections:          # 页眉页脚
@@ -97,7 +91,7 @@ def _collect(doc, target_code: str = "zh") -> List[_Unit]:
             if not runs:
                 continue
             u = _Unit(p, runs)
-            if _worth_translating(u.text, target_code):
+            if _worth_translating(u.text, target_code, source_code):
                 units.append(u)
     return units
 
@@ -118,29 +112,43 @@ def _carrier(runs):
 
 
 def _set_text(unit: _Unit, text: str) -> None:
-    """译文写进主导 run，其余清空。段落级样式（标题级别、编号、对齐、
-    间距）完全不动。"""
+    """只替换文字节点，保留同一 run 的图形、域标记及分页/分栏符。"""
+    from docx.oxml import OxmlElement
+
+    translated_run = OxmlElement("w:r")
+    translated_run.text = text
     keep = _carrier(unit.runs)
-    keep.text = text
-    for r in unit.runs:
-        if r is not keep:
-            r.text = ""
+    for run in unit.runs:
+        elements = run._r.xpath(
+            "w:t | w:tab | w:cr | w:noBreakHyphen | w:ptab | "
+            "w:br[not(@w:type) or @w:type='textWrapping']")
+        if run is keep:
+            if elements:
+                for child in list(translated_run):
+                    elements[0].addprevious(child)
+            else:
+                run._r.extend(list(translated_run))
+        for element in elements:
+            run._r.remove(element)
 
 
 def _append_translation(unit: _Unit, text: str) -> None:
-    """双语模式：在原段之后插入一个同样式的新段落放译文。"""
-    new_p = copy.deepcopy(unit.para._p)
-    unit.para._p.addnext(new_p)
-    from docx.text.paragraph import Paragraph
-    para = Paragraph(new_p, unit.para._parent)
-    runs = [r for r in para.runs if r.text]
-    if not runs:
-        return
-    keep = _carrier(runs)
-    keep.text = text
-    for r in runs:
-        if r is not keep:
-            r.text = ""
+    """以原段的样式插入译文，图形、书签与分节结构留在原段。"""
+    from docx.oxml import OxmlElement
+
+    original = unit.para._p
+    translated = OxmlElement("w:p")
+    if original.pPr is not None:
+        properties = copy.deepcopy(original.pPr)
+        if properties.sectPr is not None:
+            properties.remove(properties.sectPr)
+        translated.append(properties)
+    run = translated.add_r()
+    style = _carrier(unit.runs)._r.rPr
+    if style is not None:
+        run.append(copy.deepcopy(style))
+    run.text = text
+    original.addnext(translated)
 
 
 # ---------------------------------------------------------------------------
@@ -163,79 +171,37 @@ def translate_docx(
 
     from docx import Document
 
-    from .glossary import Glossary
-    from .pipeline import (CancelledError, _estimate_line, _maybe_pangu,
-                           _translated, build_doc_glossary, make_translator)
-
-    def report(msg: str, frac: float):
-        if progress:
-            progress(msg, max(0.0, min(1.0, frac)))
-
-    def check_cancel():
-        if should_cancel and should_cancel():
-            raise CancelledError("已取消。")
-
-    check_cancel()
+    run = TranslationRun(cfg, translator=translator, glossary=glossary, mock=mock,
+                         progress=progress, should_cancel=should_cancel)
+    report = run.report
+    run.check_cancel()
     report("正在解析 Word 文档…", 0.03)
     doc = Document(input_path)
-    units = _collect(doc, getattr(cfg, "target_lang", "zh") or "zh")
+    units = _collect(doc, cfg.target_lang or "zh", cfg.source_lang)
     texts = [u.text for u in units]
     report(f"共 {len(texts)} 个待译段落", 0.08)
 
-    if glossary is None:
-        glossary = Glossary.load(cfg.resolved_glossary_path())
-    if translator is None:
-        # 文档语境：标题（首个较短段）+ 首个长段
-        head = texts[0][:150] if texts else ""
-        body = next((t for t in texts if len(t) > 300), "")
-        ctx = head + (("\n摘要节选：" + body[:250]) if body else "")
-        translator = make_translator(cfg, mock=mock, doc_context=ctx)
-    glossary = build_doc_glossary(translator, texts, glossary, cfg, report)
-    if texts and not mock:
-        try:
-            report(_estimate_line(translator, texts, cfg), 0.09)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def tcb(done: int, total: int):
-        check_cancel()
-        report(f"正在翻译… 第 {done}/{total} 批", 0.10 + 0.80 * (done / max(total, 1)))
-
     n_done = 0
     if texts:
-        translations = [_maybe_pangu(t, cfg) for t in
-                        translator.translate_texts(texts, glossary, tcb,
-                                                   should_cancel=should_cancel)]
-        check_cancel()
+        translations = run.translate(texts, text_context(texts))
         report("正在写回 Word 文档…", 0.93)
-        bilingual = getattr(cfg, "output_mode", "translated") != "translated"
+        write = _set_text if cfg.output_mode == "translated" else _append_translation
         for u, tr in zip(units, translations):
-            if not _translated(u.text, tr, cfg):
-                continue          # 模型原样退回（专名/编号等）→ 保留原文
-            if bilingual:
-                _append_translation(u, tr)
-            else:
-                _set_text(u, tr)
-            n_done += 1
-
-        hits = getattr(translator, "cache_hits", 0)
-        if hits:
-            report(f"持久缓存命中 {hits} 段，未重复计费", 0.94)
-        failed = getattr(translator, "failed_texts", 0)
-        if failed:
-            report(f"注意：{failed} 段因网络/服务错误未翻译，已保留原文——"
-                   "重新运行即可补齐（已译段走缓存不重复计费）", 0.94)
+            if tr is not None:
+                write(u, tr)
+                n_done += 1
     else:
         report("文档中未找到可翻译的文字", 0.9)
 
-    from .paths import atomic_output
+    run.check_cancel()
     with atomic_output(output_path) as _out:
         doc.save(_out.tmp)        # 原子写出：中途失败不留半截损坏文档
+        run.check_cancel()
     report("完成", 1.0)
     return {
         "pages": 0,               # Word 无固定页数概念
         "blocks": n_done,
         "output": _out.path,      # 目标被占用时可能已自动改名
-        "mode": getattr(cfg, "output_mode", "translated"),
+        "mode": cfg.output_mode,
         "backend": "docx",
     }

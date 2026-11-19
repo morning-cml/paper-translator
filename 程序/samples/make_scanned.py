@@ -13,11 +13,12 @@ from pathlib import Path
 
 import fitz
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SRC = ROOT.parent / ("Observing a robot peer's failures facilitates "
-                             "students' classroom learning.pdf")
-FALLBACK_SRC = ROOT / "samples" / "sample_paper.pdf"
-DEFAULT_OUT = ROOT / "samples" / "sample_scanned.pdf"
+if __package__:
+    from .fixtures import SAMPLE_PDF, find_paper
+else:
+    from fixtures import SAMPLE_PDF, find_paper
+
+DEFAULT_OUT = SAMPLE_PDF.with_name("sample_scanned.pdf")
 DPI = 150
 
 
@@ -37,8 +38,7 @@ def make_scanned(src: Path, out: Path, max_pages: int = 3) -> int:
 
 
 if __name__ == "__main__":
-    src = Path(sys.argv[1]) if len(sys.argv) > 1 else (
-        DEFAULT_SRC if DEFAULT_SRC.exists() else FALLBACK_SRC)
+    src = Path(sys.argv[1]) if len(sys.argv) > 1 else (find_paper() or SAMPLE_PDF)
     out = Path(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_OUT
     pages = int(sys.argv[3]) if len(sys.argv) > 3 else 3
     n = make_scanned(src, out, pages)

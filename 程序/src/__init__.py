@@ -15,7 +15,8 @@
     metrics         版面保真量化评测（BIoU + UTB）
     translator      翻译客户端（任意 OpenAI 兼容接口，含离线 Mock）
     quality         译文质量自检（截断/啰嗦/数字错漏/元话语/重复退化）
-    pipeline        串联整个翻译流水线
+    document_translation 各格式共用的翻译阶段
+    pipeline        文档格式分派和 PDF 流程编排
     gui             Tkinter 经典界面（已冻结，仅作网页版启动失败时的备用）
 
 版本号的唯一来源是 `version.py`，此处只做转发——两处各写一份必然会漂。
