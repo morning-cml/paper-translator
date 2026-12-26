@@ -1,0 +1,788 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at_utc": "2026-12-26T17:30:31.657303+00:00",
+  "manifest_path": "C:\\Users\\test\\Desktop\\create\\PaperTranslator-v2\\benchmarks\\manifest.json",
+  "max_pages": null,
+  "evaluated_count": 2,
+  "skipped_optional_count": 2,
+  "benchmarks": [
+    {
+      "id": "robot_peer_failures",
+      "title": "Observing a robot peer's failures facilitates students' classroom learning",
+      "track": "pdf",
+      "access": "readonly_external",
+      "tags": [
+        "science_two_column",
+        "inline_formulas",
+        "figure_wrap",
+        "cross_column_paragraph",
+        "numbered_references",
+        "v1_golden"
+      ],
+      "metrics": {
+        "path": "C:\\Users\\test\\Desktop\\create\\Translation\\documents\\originals\\Observing a robot peer's failures facilitates students' classroom learning.pdf",
+        "file_name": "Observing a robot peer's failures facilitates students' classroom learning.pdf",
+        "file_size_bytes": 2452984,
+        "sha256": "1df3022185582388d9ce3364e99d2de8251bbdb28c79bd2b71318359b2f8ad96",
+        "pages": 15,
+        "total_pages": 15,
+        "blocks": 209,
+        "self_biou": 1.0,
+        "self_biou_matched": 1.0,
+        "self_utb": {
+          "target_lang": "zh",
+          "blocks": 195,
+          "untranslated": 195,
+          "ratio": 1.0,
+          "per_page_avg": 13.0
+        },
+        "text_layer_cleanliness": {
+          "pages": 15,
+          "fitz_words_total": 11457,
+          "pdfplumber_words_total": 11347,
+          "fitz_chars_total": 63825,
+          "pdfplumber_chars_total": 63593,
+          "out_of_bounds_words_total": 0,
+          "xobjects_total": 16,
+          "max_plumber_to_fitz_word_ratio": 1.0112,
+          "max_plumber_to_fitz_char_ratio": 1.0,
+          "is_clean": true,
+          "flagged_pages": [],
+          "per_page": [
+            {
+              "page": 0,
+              "fitz_words": 939,
+              "pdfplumber_words": 923,
+              "fitz_chars": 5693,
+              "pdfplumber_chars": 5666,
+              "plumber_to_fitz_word_ratio": 0.983,
+              "plumber_to_fitz_char_ratio": 0.9953,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 2,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 1,
+              "fitz_words": 1010,
+              "pdfplumber_words": 1004,
+              "fitz_chars": 5760,
+              "pdfplumber_chars": 5742,
+              "plumber_to_fitz_word_ratio": 0.9941,
+              "plumber_to_fitz_char_ratio": 0.9969,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 2,
+              "fitz_words": 335,
+              "pdfplumber_words": 317,
+              "fitz_chars": 1771,
+              "pdfplumber_chars": 1765,
+              "plumber_to_fitz_word_ratio": 0.9463,
+              "plumber_to_fitz_char_ratio": 0.9966,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 3,
+              "fitz_words": 542,
+              "pdfplumber_words": 526,
+              "fitz_chars": 2887,
+              "pdfplumber_chars": 2880,
+              "plumber_to_fitz_word_ratio": 0.9705,
+              "plumber_to_fitz_char_ratio": 0.9976,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 4,
+              "fitz_words": 205,
+              "pdfplumber_words": 186,
+              "fitz_chars": 1000,
+              "pdfplumber_chars": 995,
+              "plumber_to_fitz_word_ratio": 0.9073,
+              "plumber_to_fitz_char_ratio": 0.995,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 5,
+              "fitz_words": 597,
+              "pdfplumber_words": 602,
+              "fitz_chars": 3145,
+              "pdfplumber_chars": 3124,
+              "plumber_to_fitz_word_ratio": 1.0084,
+              "plumber_to_fitz_char_ratio": 0.9933,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 6,
+              "fitz_words": 1158,
+              "pdfplumber_words": 1171,
+              "fitz_chars": 6248,
+              "pdfplumber_chars": 6221,
+              "plumber_to_fitz_word_ratio": 1.0112,
+              "plumber_to_fitz_char_ratio": 0.9957,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 7,
+              "fitz_words": 640,
+              "pdfplumber_words": 623,
+              "fitz_chars": 3469,
+              "pdfplumber_chars": 3462,
+              "plumber_to_fitz_word_ratio": 0.9734,
+              "plumber_to_fitz_char_ratio": 0.998,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 8,
+              "fitz_words": 1153,
+              "pdfplumber_words": 1157,
+              "fitz_chars": 6637,
+              "pdfplumber_chars": 6606,
+              "plumber_to_fitz_word_ratio": 1.0035,
+              "plumber_to_fitz_char_ratio": 0.9953,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 9,
+              "fitz_words": 1144,
+              "pdfplumber_words": 1142,
+              "fitz_chars": 6547,
+              "pdfplumber_chars": 6523,
+              "plumber_to_fitz_word_ratio": 0.9983,
+              "plumber_to_fitz_char_ratio": 0.9963,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 10,
+              "fitz_words": 580,
+              "pdfplumber_words": 563,
+              "fitz_chars": 3097,
+              "pdfplumber_chars": 3090,
+              "plumber_to_fitz_word_ratio": 0.9707,
+              "plumber_to_fitz_char_ratio": 0.9977,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 11,
+              "fitz_words": 1080,
+              "pdfplumber_words": 1069,
+              "fitz_chars": 6156,
+              "pdfplumber_chars": 6143,
+              "plumber_to_fitz_word_ratio": 0.9898,
+              "plumber_to_fitz_char_ratio": 0.9979,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 12,
+              "fitz_words": 1665,
+              "pdfplumber_words": 1679,
+              "fitz_chars": 9013,
+              "pdfplumber_chars": 8974,
+              "plumber_to_fitz_word_ratio": 1.0084,
+              "plumber_to_fitz_char_ratio": 0.9957,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 13,
+              "fitz_words": 285,
+              "pdfplumber_words": 261,
+              "fitz_chars": 1578,
+              "pdfplumber_chars": 1578,
+              "plumber_to_fitz_word_ratio": 0.9158,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 14,
+              "fitz_words": 124,
+              "pdfplumber_words": 124,
+              "fitz_chars": 824,
+              "pdfplumber_chars": 824,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 1,
+              "clean": true,
+              "reasons": []
+            }
+          ]
+        },
+        "links_and_toc": {
+          "pages_scanned": 15,
+          "total_pages": 15,
+          "toc_count": 35,
+          "toc_valid": 34,
+          "toc_invalid": 1,
+          "toc_max_level": 5,
+          "links_total": 251,
+          "links_internal_goto": 245,
+          "links_internal_valid": 245,
+          "links_internal_broken": 0,
+          "links_uri": 6,
+          "links_named": 0,
+          "links_named_valid": 0,
+          "links_named_broken": 0,
+          "links_internal_all_valid": 245,
+          "links_internal_all_broken": 0,
+          "links_other": 0,
+          "integrity_ok": false
+        },
+        "style_stats": {
+          "pages_scanned": 15,
+          "total_spans": 2177,
+          "total_chars": 73647,
+          "unique_fonts_count": 16,
+          "top_fonts": [
+            {
+              "font": "MinionPro-Regular",
+              "chars": 49916
+            },
+            {
+              "font": "MyriadPro-Regular",
+              "chars": 15107
+            },
+            {
+              "font": "MyriadPro-It",
+              "chars": 2077
+            },
+            {
+              "font": "MyriadPro-Semibold",
+              "chars": 1870
+            },
+            {
+              "font": "MyriadPro-Bold",
+              "chars": 1747
+            },
+            {
+              "font": "Times-Roman",
+              "chars": 1185
+            },
+            {
+              "font": "Helvetica",
+              "chars": 697
+            },
+            {
+              "font": "MinionPro-It",
+              "chars": 435
+            },
+            {
+              "font": "MyriadPro-BoldIt",
+              "chars": 309
+            },
+            {
+              "font": "STIX-Regular",
+              "chars": 131
+            }
+          ],
+          "font_size_min": 5.32,
+          "font_size_max": 18.0,
+          "font_size_median": 9.5,
+          "font_size_mode": 9.5,
+          "font_size_spread": 12.68,
+          "bold_spans": 214,
+          "bold_char_ratio": 0.054883,
+          "italic_spans": 348,
+          "italic_char_ratio": 0.038943,
+          "monospace_spans": 0,
+          "monospace_char_ratio": 0.0,
+          "superscript_spans": 26,
+          "non_black_spans": 2146,
+          "unique_colors_count": 5,
+          "image_count": 12,
+          "rotated_pages": [],
+          "page_dimensions": {
+            "594.0x756.0": 15
+          }
+        }
+      }
+    },
+    {
+      "id": "music_therapy_chi",
+      "title": "Understanding Human-AI Collaboration in Music Therapy Through Co-Design with Therapists",
+      "track": "pdf",
+      "access": "readonly_external",
+      "tags": [
+        "acm_chi_acmart",
+        "linlibertine_tb_bold",
+        "same_size_headings",
+        "centered_title",
+        "blockquote",
+        "bracket_references",
+        "running_header",
+        "v1_golden"
+      ],
+      "metrics": {
+        "path": "C:\\Users\\test\\Desktop\\create\\Translation\\documents\\originals\\1. Understanding Human-AI Collaboration in Music Therapy Through Co-Design with Therapists.pdf",
+        "file_name": "1. Understanding Human-AI Collaboration in Music Therapy Through Co-Design with Therapists.pdf",
+        "file_size_bytes": 3950043,
+        "sha256": "a28eed81b06bbf9ce327ff5982168ddcdff2495f3ff65bc6ab0001d6d0303558",
+        "pages": 21,
+        "total_pages": 21,
+        "blocks": 510,
+        "self_biou": 1.0,
+        "self_biou_matched": 1.0,
+        "self_utb": {
+          "target_lang": "zh",
+          "blocks": 458,
+          "untranslated": 458,
+          "ratio": 1.0,
+          "per_page_avg": 21.8095
+        },
+        "text_layer_cleanliness": {
+          "pages": 21,
+          "fitz_words_total": 16461,
+          "pdfplumber_words_total": 18096,
+          "fitz_chars_total": 95778,
+          "pdfplumber_chars_total": 95778,
+          "out_of_bounds_words_total": 0,
+          "xobjects_total": 0,
+          "max_plumber_to_fitz_word_ratio": 3.3322,
+          "max_plumber_to_fitz_char_ratio": 1.0,
+          "is_clean": true,
+          "flagged_pages": [],
+          "per_page": [
+            {
+              "page": 0,
+              "fitz_words": 750,
+              "pdfplumber_words": 861,
+              "fitz_chars": 4645,
+              "pdfplumber_chars": 4645,
+              "plumber_to_fitz_word_ratio": 1.148,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 1,
+              "fitz_words": 990,
+              "pdfplumber_words": 990,
+              "fitz_chars": 5784,
+              "pdfplumber_chars": 5784,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 2,
+              "fitz_words": 997,
+              "pdfplumber_words": 997,
+              "fitz_chars": 5773,
+              "pdfplumber_chars": 5773,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 3,
+              "fitz_words": 990,
+              "pdfplumber_words": 1089,
+              "fitz_chars": 5831,
+              "pdfplumber_chars": 5831,
+              "plumber_to_fitz_word_ratio": 1.1,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 4,
+              "fitz_words": 670,
+              "pdfplumber_words": 670,
+              "fitz_chars": 3979,
+              "pdfplumber_chars": 3979,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 5,
+              "fitz_words": 611,
+              "pdfplumber_words": 2036,
+              "fitz_chars": 3633,
+              "pdfplumber_chars": 3633,
+              "plumber_to_fitz_word_ratio": 3.3322,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 6,
+              "fitz_words": 767,
+              "pdfplumber_words": 767,
+              "fitz_chars": 4306,
+              "pdfplumber_chars": 4306,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 7,
+              "fitz_words": 151,
+              "pdfplumber_words": 151,
+              "fitz_chars": 798,
+              "pdfplumber_chars": 798,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 8,
+              "fitz_words": 731,
+              "pdfplumber_words": 731,
+              "fitz_chars": 4164,
+              "pdfplumber_chars": 4164,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 9,
+              "fitz_words": 937,
+              "pdfplumber_words": 937,
+              "fitz_chars": 5232,
+              "pdfplumber_chars": 5232,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 10,
+              "fitz_words": 781,
+              "pdfplumber_words": 781,
+              "fitz_chars": 4376,
+              "pdfplumber_chars": 4376,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 11,
+              "fitz_words": 1002,
+              "pdfplumber_words": 1002,
+              "fitz_chars": 5135,
+              "pdfplumber_chars": 5135,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 12,
+              "fitz_words": 953,
+              "pdfplumber_words": 953,
+              "fitz_chars": 5526,
+              "pdfplumber_chars": 5526,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 13,
+              "fitz_words": 994,
+              "pdfplumber_words": 994,
+              "fitz_chars": 5936,
+              "pdfplumber_chars": 5936,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 14,
+              "fitz_words": 1000,
+              "pdfplumber_words": 1000,
+              "fitz_chars": 6010,
+              "pdfplumber_chars": 6010,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 15,
+              "fitz_words": 1503,
+              "pdfplumber_words": 1503,
+              "fitz_chars": 9207,
+              "pdfplumber_chars": 9207,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 16,
+              "fitz_words": 1476,
+              "pdfplumber_words": 1476,
+              "fitz_chars": 9028,
+              "pdfplumber_chars": 9028,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 17,
+              "fitz_words": 119,
+              "pdfplumber_words": 119,
+              "fitz_chars": 728,
+              "pdfplumber_chars": 728,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 18,
+              "fitz_words": 800,
+              "pdfplumber_words": 800,
+              "fitz_chars": 4421,
+              "pdfplumber_chars": 4421,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 19,
+              "fitz_words": 213,
+              "pdfplumber_words": 213,
+              "fitz_chars": 1114,
+              "pdfplumber_chars": 1114,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            },
+            {
+              "page": 20,
+              "fitz_words": 26,
+              "pdfplumber_words": 26,
+              "fitz_chars": 152,
+              "pdfplumber_chars": 152,
+              "plumber_to_fitz_word_ratio": 1.0,
+              "plumber_to_fitz_char_ratio": 1.0,
+              "out_of_bounds_words": 0,
+              "out_of_bounds_ratio": 0.0,
+              "xobject_count": 0,
+              "clean": true,
+              "reasons": []
+            }
+          ]
+        },
+        "links_and_toc": {
+          "pages_scanned": 21,
+          "total_pages": 21,
+          "toc_count": 34,
+          "toc_valid": 34,
+          "toc_invalid": 0,
+          "toc_max_level": 2,
+          "links_total": 190,
+          "links_internal_goto": 0,
+          "links_internal_valid": 0,
+          "links_internal_broken": 0,
+          "links_uri": 34,
+          "links_named": 156,
+          "links_named_valid": 156,
+          "links_named_broken": 0,
+          "links_internal_all_valid": 156,
+          "links_internal_all_broken": 0,
+          "links_other": 0,
+          "integrity_ok": true
+        },
+        "style_stats": {
+          "pages_scanned": 21,
+          "total_spans": 16767,
+          "total_chars": 95778,
+          "unique_fonts_count": 8,
+          "top_fonts": [
+            {
+              "font": "LinLibertineT",
+              "chars": 77682
+            },
+            {
+              "font": "LinLibertineTI",
+              "chars": 13575
+            },
+            {
+              "font": "LinLibertineTB",
+              "chars": 2188
+            },
+            {
+              "font": "LinBiolinumT",
+              "chars": 1280
+            },
+            {
+              "font": "LinBiolinumTI",
+              "chars": 875
+            },
+            {
+              "font": "LinLibertineTBI",
+              "chars": 85
+            },
+            {
+              "font": "LinBiolinumTB",
+              "chars": 78
+            },
+            {
+              "font": "txsys",
+              "chars": 15
+            }
+          ],
+          "font_size_min": 5.48,
+          "font_size_max": 17.22,
+          "font_size_median": 8.93,
+          "font_size_mode": 9.06,
+          "font_size_spread": 11.74,
+          "bold_spans": 382,
+          "bold_char_ratio": 0.024546,
+          "italic_spans": 2708,
+          "italic_char_ratio": 0.151757,
+          "monospace_spans": 0,
+          "monospace_char_ratio": 0.0,
+          "superscript_spans": 5,
+          "non_black_spans": 0,
+          "unique_colors_count": 1,
+          "image_count": 7,
+          "rotated_pages": [],
+          "page_dimensions": {
+            "612.0x792.0": 21
+          }
+        }
+      }
+    }
+  ],
+  "skipped_optional": [
+    {
+      "id": "future_arxiv_booktabs_sample",
+      "path": "C:\\Users\\test\\Desktop\\create\\PaperTranslator-v2\\benchmarks\\private\\arxiv_booktabs_sample.tar.gz",
+      "reason": "optional_not_provisioned"
+    },
+    {
+      "id": "future_hard_pdf_three_line_table",
+      "path": "C:\\Users\\test\\Desktop\\create\\PaperTranslator-v2\\benchmarks\\private\\hard_three_line_table.pdf",
+      "reason": "optional_not_provisioned"
+    }
+  ]
+}

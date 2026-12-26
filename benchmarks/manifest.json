@@ -1,0 +1,76 @@
+{
+  "schema_version": "1.0.0",
+  "description": "PaperTranslator v2 golden benchmark manifest. External old-repo PDFs are strictly read-only references; private future datasets live under gitignored benchmarks/private/.",
+  "benchmarks": [
+    {
+      "id": "robot_peer_failures",
+      "title": "Observing a robot peer's failures facilitates students' classroom learning",
+      "track": "pdf",
+      "path": "C:/Users/test/Desktop/create/Translation/documents/originals/Observing a robot peer's failures facilitates students' classroom learning.pdf",
+      "access": "readonly_external",
+      "required": true,
+      "source_lang": "en",
+      "default_target_lang": "zh",
+      "tags": [
+        "science_two_column",
+        "inline_formulas",
+        "figure_wrap",
+        "cross_column_paragraph",
+        "numbered_references",
+        "v1_golden"
+      ],
+      "notes": "Read-only reference PDF in old v1 repo (15 pages, dense inline math, 35 TOC, 251 links, 12 images)."
+    },
+    {
+      "id": "music_therapy_chi",
+      "title": "Understanding Human-AI Collaboration in Music Therapy Through Co-Design with Therapists",
+      "track": "pdf",
+      "path": "C:/Users/test/Desktop/create/Translation/documents/originals/1. Understanding Human-AI Collaboration in Music Therapy Through Co-Design with Therapists.pdf",
+      "access": "readonly_external",
+      "required": true,
+      "source_lang": "en",
+      "default_target_lang": "zh",
+      "tags": [
+        "acm_chi_acmart",
+        "linlibertine_tb_bold",
+        "same_size_headings",
+        "centered_title",
+        "blockquote",
+        "bracket_references",
+        "running_header",
+        "v1_golden"
+      ],
+      "notes": "Read-only reference PDF in old v1 repo (21 pages, ACM acmart, 34 TOC, 190 links, 7 images)."
+    },
+    {
+      "id": "future_arxiv_booktabs_sample",
+      "title": "Future M2 arXiv LaTeX source bundle (placeholder)",
+      "track": "latex",
+      "path": "benchmarks/private/arxiv_booktabs_sample.tar.gz",
+      "access": "local_private",
+      "required": false,
+      "source_lang": "en",
+      "default_target_lang": "zh",
+      "tags": [
+        "m2_track_a",
+        "booktabs_three_line_table"
+      ],
+      "notes": "Optional placeholder for M2 Track A arXiv LaTeX evaluation."
+    },
+    {
+      "id": "future_hard_pdf_three_line_table",
+      "title": "Future M3 hard PDF with three-line tables / rotated pages (placeholder)",
+      "track": "pdf",
+      "path": "benchmarks/private/hard_three_line_table.pdf",
+      "access": "local_private",
+      "required": false,
+      "source_lang": "en",
+      "default_target_lang": "zh",
+      "tags": [
+        "m3_track_b",
+        "three_line_table"
+      ],
+      "notes": "Optional placeholder for M3 Track B hard-PDF evaluation."
+    }
+  ]
+}

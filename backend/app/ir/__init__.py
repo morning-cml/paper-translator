@@ -1,0 +1,58 @@
+"""Canonical Document IR public exports."""
+
+from .enums import Alignment, AnchorKind, BlockType, InlineTagKind, SpanKind, TrackType
+from .inline_tags import (
+    InlineTagEntry,
+    InlineTagMap,
+    InlineTagValidationError,
+    TaggedTextPayload,
+    TagValidationIssue,
+    TagValidationResult,
+    parse_and_validate_tagged_text,
+    reconstruct_spans_from_tagged_text,
+    serialize_spans_to_tagged_text,
+)
+from .models import (
+    IR_SCHEMA_VERSION,
+    BBox,
+    BlockNode,
+    DocumentIR,
+    DocumentMetadata,
+    InlineSpan,
+    PageNode,
+    SectionNode,
+    SourceAnchor,
+    TableCell,
+    TableGrid,
+    TextStyle,
+)
+
+__all__ = [
+    "IR_SCHEMA_VERSION",
+    "Alignment",
+    "AnchorKind",
+    "BBox",
+    "BlockNode",
+    "BlockType",
+    "DocumentIR",
+    "DocumentMetadata",
+    "InlineSpan",
+    "InlineTagEntry",
+    "InlineTagKind",
+    "InlineTagMap",
+    "InlineTagValidationError",
+    "PageNode",
+    "SectionNode",
+    "SourceAnchor",
+    "SpanKind",
+    "TableCell",
+    "TableGrid",
+    "TagValidationIssue",
+    "TagValidationResult",
+    "TaggedTextPayload",
+    "TextStyle",
+    "TrackType",
+    "parse_and_validate_tagged_text",
+    "reconstruct_spans_from_tagged_text",
+    "serialize_spans_to_tagged_text",
+]
