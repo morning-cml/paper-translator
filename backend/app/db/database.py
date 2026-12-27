@@ -3,15 +3,43 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 DB_SCHEMA_VERSION = "1"
+_T = TypeVar("_T")
+_WAL_INIT_MAX_RETRIES = 8
+_WAL_INIT_BASE_DELAY_S = 0.02
+
+
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _retry_on_sqlite_lock(
+    fn: Callable[[], _T],
+    *,
+    max_retries: int = _WAL_INIT_MAX_RETRIES,
+    base_delay: float = _WAL_INIT_BASE_DELAY_S,
+) -> _T:
+    """Retry transient SQLite lock/busy errors during cold-start WAL/schema init."""
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_lock_error(exc) or attempt >= max_retries:
+                raise
+            delay = base_delay * (2 ** min(attempt, 5)) + random.uniform(0.0, base_delay)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def utc_now_iso() -> str:
@@ -219,17 +247,20 @@ class WorkbenchDB:
             self._conn.execute("PRAGMA busy_timeout = 5000")
             self._conn.execute("PRAGMA temp_store = MEMORY")
             if not self.is_memory:
-                self._conn.execute("PRAGMA journal_mode = WAL")
-                self._conn.execute("PRAGMA synchronous = NORMAL")
+                _retry_on_sqlite_lock(lambda: self._conn.execute("PRAGMA journal_mode = WAL"))
+                _retry_on_sqlite_lock(lambda: self._conn.execute("PRAGMA synchronous = NORMAL"))
 
     def _init_schema(self) -> None:
-        with self._lock:
+        def _apply_schema() -> None:
             self._conn.executescript(_SCHEMA_SQL)
             with self.transaction() as conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
                     ("schema_version", DB_SCHEMA_VERSION),
                 )
+
+        with self._lock:
+            _retry_on_sqlite_lock(_apply_schema)
 
     @property
     def journal_mode(self) -> str:

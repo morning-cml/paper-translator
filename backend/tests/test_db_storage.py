@@ -463,3 +463,53 @@ def test_multiprocess_sqlite_wal_concurrent_writes(tmp_path: Path) -> None:
     with WorkbenchDB(db_path) as db:
         assert db.journal_mode == "wal"
         assert TranslationMemoryStore(db).count() == 80
+
+
+def test_wal_pragma_retry_recovers_from_transient_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify cold-start PRAGMA journal_mode = WAL retries transient SQLite lock errors."""
+    import sqlite3
+
+    from app.db import database as db_mod
+
+    attempts = {"wal": 0}
+    orig_retry = db_mod._retry_on_sqlite_lock
+
+    def _fast_retry(fn, *, max_retries=8, base_delay=0.02):
+        return orig_retry(fn, max_retries=max_retries, base_delay=0.001)
+
+    monkeypatch.setattr(db_mod, "_retry_on_sqlite_lock", _fast_retry)
+
+    real_connect = sqlite3.connect
+
+    class _FlakyWALConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args, **kwargs):
+            if "journal_mode = WAL" in sql and attempts["wal"] < 2:
+                attempts["wal"] += 1
+                raise sqlite3.OperationalError("database is locked")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def __setattr__(self, name: str, value) -> None:
+            if name == "_inner":
+                super().__setattr__(name, value)
+            else:
+                setattr(self._inner, name, value)
+
+    monkeypatch.setattr(
+        db_mod.sqlite3,
+        "connect",
+        lambda *a, **kw: _FlakyWALConn(real_connect(*a, **kw)),
+    )
+
+    db_path = tmp_path / "flaky_wal.db"
+    with WorkbenchDB(db_path) as db:
+        assert attempts["wal"] == 2
+        assert db.journal_mode == "wal"
+        assert db.fts5_enabled is True
