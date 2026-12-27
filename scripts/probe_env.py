@@ -108,12 +108,15 @@ def _check_python_isolation(executable: str | None = None) -> dict[str, Any]:
 def _check_packages() -> dict[str, dict[str, Any]]:
     specs = [
         ("pydantic", "pydantic"),
+        ("httpx", "httpx"),
         ("pymupdf", "pymupdf"),
         ("pdfplumber", "pdfplumber"),
         ("pytest", "pytest"),
         ("pytest-asyncio", "pytest_asyncio"),
         ("ruff", "ruff"),
         ("app.ir", "app.ir"),
+        ("app.db", "app.db"),
+        ("app.brain", "app.brain"),
     ]
     results: dict[str, dict[str, Any]] = {}
     for label, mod_name in specs:
@@ -133,6 +136,10 @@ def _check_packages() -> dict[str, dict[str, Any]]:
             version = getattr(mod, "__version__", None) or getattr(mod, "VersionBind", None)
             if version is None and mod_name == "app.ir":
                 version = getattr(mod, "IR_SCHEMA_VERSION", "ok")
+            elif version is None and mod_name == "app.db":
+                version = f"schema-v{getattr(mod, 'DB_SCHEMA_VERSION', '1')}"
+            elif version is None and mod_name == "app.brain":
+                version = getattr(mod, "PROMPT_VERSION", "ok")
             results[label] = {"installed": True, "version": str(version) if version else "unknown"}
         except Exception as exc:
             results[label] = {"installed": False, "version": None, "error": str(exc)}
@@ -246,11 +253,16 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
     webview2 = _check_webview2()
     old_assets = _check_old_repo_assets(old_repo)
 
-    required_pkgs_ok = all(info["installed"] for info in packages.values())
-    m0_ready = py_info["ok"] and sqlite_info["fts5_enabled"] and required_pkgs_ok
+    m0_pkgs = ("pydantic", "pymupdf", "pdfplumber", "pytest", "pytest-asyncio", "ruff", "app.ir")
+    m1_pkgs = ("httpx", "app.db", "app.brain")
+    m0_pkgs_ok = all(packages[k]["installed"] for k in m0_pkgs)
+    m1_pkgs_ok = all(packages[k]["installed"] for k in m1_pkgs)
+    m0_ready = py_info["ok"] and sqlite_info["fts5_enabled"] and m0_pkgs_ok
+    m1_ready = m0_ready and m1_pkgs_ok
 
     return {
         "m0_ready": m0_ready,
+        "m1_ready": m1_ready,
         "python": py_info,
         "sqlite": sqlite_info,
         "packages": packages,
@@ -271,6 +283,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
     lines = [
         "=== PaperTranslator v2 Environment Probe ===",
         f"Overall M0    : {'[OK] READY' if report['m0_ready'] else '[FAIL] NOT READY'}",
+        f"Overall M1    : {'[OK] READY' if report.get('m1_ready') else '[FAIL] NOT READY'}",
         f"Python        : {py_tag} {py['version']} ({py['executable']})",
         (
             f"  Isolation   : in_expected_env={py['in_expected_env']}, "
@@ -279,7 +292,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
         ),
         f"SQLite        : {sq_tag} version={sq['sqlite_version']}, fts5={sq['fts5_enabled']}",
         "",
-        "M0 Python Packages:",
+        "Python Packages (M0 + M1):",
     ]
     for name, info in report["packages"].items():
         tag = "[OK]" if info["installed"] else "[FAIL]"
@@ -337,7 +350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         safe_print(format_probe_report(report))
 
-    if args.strict and not report["m0_ready"]:
+    if args.strict and not (report["m0_ready"] and report.get("m1_ready", False)):
         return 1
     return 0
 

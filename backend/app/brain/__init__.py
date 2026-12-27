@@ -1,1 +1,96 @@
-"""Academic multi-stage translation brain (scheduled for M1)."""
+"""4-stage academic translation brain, async LLM clients, QA, and language utilities."""
+
+from .client import (
+    AsyncLLMClient,
+    LLMAuthError,
+    LLMClientError,
+    LLMRateLimitError,
+    LLMRequestError,
+    LLMResponse,
+    LLMResponseError,
+    MockLLMClient,
+    OpenAICompatibleLLMClient,
+    estimate_tokens,
+    parse_retry_after,
+)
+from .critic import DocumentQAReport, run_qa_and_critic
+from .glossary_extractor import (
+    GlossaryCandidate,
+    GlossaryExtractionResult,
+    extract_document_glossary,
+    extract_local_candidates,
+)
+from .languages import (
+    LANGUAGE_BY_CODE,
+    SUPPORTED_LANGUAGES,
+    LanguageSpec,
+    detect_language,
+    is_translated,
+    length_band,
+    looks_like,
+    normalize_lang_code,
+    should_translate_text,
+    source_prompt_name,
+    strip_protocol_tags,
+    target_prompt_name,
+)
+from .pipeline import TranslationBrain, TranslationRunResult
+from .profiler import DocumentProfile, SectionOutlineEntry, profile_document
+from .prompts import PROMPT_VERSION
+from .quality import (
+    QualityIssue,
+    QualityReport,
+    check_translation,
+    chinese_numeral_forms,
+    find_missing_numbers,
+    has_meta_discourse_prefix,
+    max_substring_repetition,
+)
+from .translator import Stage3Stats, translate_document_blocks
+
+__all__ = [
+    "LANGUAGE_BY_CODE",
+    "PROMPT_VERSION",
+    "SUPPORTED_LANGUAGES",
+    "AsyncLLMClient",
+    "DocumentProfile",
+    "DocumentQAReport",
+    "GlossaryCandidate",
+    "GlossaryExtractionResult",
+    "LLMAuthError",
+    "LLMClientError",
+    "LLMRateLimitError",
+    "LLMRequestError",
+    "LLMResponse",
+    "LLMResponseError",
+    "LanguageSpec",
+    "MockLLMClient",
+    "OpenAICompatibleLLMClient",
+    "QualityIssue",
+    "QualityReport",
+    "SectionOutlineEntry",
+    "Stage3Stats",
+    "TranslationBrain",
+    "TranslationRunResult",
+    "check_translation",
+    "chinese_numeral_forms",
+    "detect_language",
+    "estimate_tokens",
+    "extract_document_glossary",
+    "extract_local_candidates",
+    "find_missing_numbers",
+    "has_meta_discourse_prefix",
+    "is_translated",
+    "length_band",
+    "looks_like",
+    "max_substring_repetition",
+    "normalize_lang_code",
+    "parse_retry_after",
+    "profile_document",
+    "run_qa_and_critic",
+    "should_translate_text",
+    "source_prompt_name",
+    "strip_protocol_tags",
+    "target_prompt_name",
+    "translate_document_blocks",
+]
