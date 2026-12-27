@@ -1,0 +1,288 @@
+{
+  "schema_version": "1.0.0",
+  "milestone": "M2",
+  "generated_at_utc": "2026-12-27T03:50:24.647333+00:00",
+  "all_builds_succeeded": true,
+  "papers_tested": 3,
+  "papers": [
+    {
+      "id": "neurips_attention_1706_03762",
+      "arxiv_id": "1706.03762",
+      "category": "NeurIPS/ICLR (dense math + booktabs three-line tables)",
+      "title": "Attention Is All You Need",
+      "document_class": "article",
+      "main_tex": "ms.tex",
+      "tex_files_total": 10,
+      "tex_files_visited": 8,
+      "include_edges": 7,
+      "bbl_files": 0,
+      "bib_files": 0,
+      "sections_count": 24,
+      "blocks_total": 347,
+      "blocks_translatable": 168,
+      "block_type_counts": {
+        "title": 1,
+        "paragraph": 294,
+        "heading": 28,
+        "caption": 9,
+        "equation_display": 5,
+        "footnote": 2,
+        "list_item": 3,
+        "table": 4,
+        "reference": 1
+      },
+      "tables_total": 4,
+      "three_line_tables": 2,
+      "brain_stats": {
+        "total_translatable": 163,
+        "translated_blocks": 163,
+        "failed_blocks": 0,
+        "tag_failures": 0,
+        "skipped_blocks": 184
+      },
+      "translated_build": {
+        "success": true,
+        "engine_used": "xelatex",
+        "engines_tried": [
+          "xelatex"
+        ],
+        "compile_attempts": 1,
+        "forced_pass": false,
+        "page_count": 14,
+        "repaired_blocks": 0,
+        "fallback_blocks": 0,
+        "error_count": 0,
+        "sample_errors": [],
+        "synctex_line_records": 570,
+        "synctex_mapped_blocks": 183,
+        "eval": {
+          "text_layer_clean": true,
+          "toc_count": 22,
+          "toc_invalid": 0,
+          "links_total": 97,
+          "links_internal_broken": 0,
+          "bold_char_ratio": 0.011083,
+          "italic_char_ratio": 0.094469,
+          "total_chars": 18948,
+          "utb_untranslated": 102,
+          "utb_total_blocks": 199,
+          "utb_ratio": 0.512563
+        },
+        "synctex_roundtrip_hit": true
+      },
+      "bilingual_build": {
+        "success": true,
+        "engine_used": "xelatex",
+        "engines_tried": [
+          "xelatex"
+        ],
+        "compile_attempts": 1,
+        "forced_pass": false,
+        "page_count": 21,
+        "repaired_blocks": 0,
+        "fallback_blocks": 0,
+        "error_count": 0,
+        "sample_errors": [],
+        "synctex_line_records": 683,
+        "synctex_mapped_blocks": 189,
+        "eval": {
+          "text_layer_clean": true,
+          "toc_count": 22,
+          "toc_invalid": 0,
+          "links_total": 192,
+          "links_internal_broken": 0,
+          "bold_char_ratio": 0.016704,
+          "italic_char_ratio": 0.047937,
+          "total_chars": 43223
+        },
+        "synctex_roundtrip_hit": true
+      },
+      "elapsed_seconds": 11.09
+    },
+    {
+      "id": "naacl_bert_1810_04805",
+      "arxiv_id": "1810.04805",
+      "category": "ACL/NAACL (custom macros + multi-file \\input)",
+      "title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+      "document_class": "article",
+      "main_tex": "main.tex",
+      "tex_files_total": 20,
+      "tex_files_visited": 20,
+      "include_edges": 19,
+      "bbl_files": 2,
+      "bib_files": 0,
+      "sections_count": 30,
+      "blocks_total": 576,
+      "blocks_translatable": 274,
+      "block_type_counts": {
+        "title": 1,
+        "paragraph": 473,
+        "heading": 44,
+        "list_item": 24,
+        "caption": 13,
+        "footnote": 11,
+        "table": 8,
+        "equation_display": 1,
+        "figure": 1
+      },
+      "tables_total": 8,
+      "three_line_tables": 8,
+      "brain_stats": {
+        "total_translatable": 262,
+        "translated_blocks": 262,
+        "failed_blocks": 0,
+        "tag_failures": 0,
+        "skipped_blocks": 314
+      },
+      "translated_build": {
+        "success": true,
+        "engine_used": "lualatex",
+        "engines_tried": [
+          "lualatex"
+        ],
+        "compile_attempts": 1,
+        "forced_pass": false,
+        "page_count": 14,
+        "repaired_blocks": 0,
+        "fallback_blocks": 0,
+        "error_count": 0,
+        "sample_errors": [],
+        "synctex_line_records": 496,
+        "synctex_mapped_blocks": 247,
+        "eval": {
+          "text_layer_clean": true,
+          "toc_count": 29,
+          "toc_invalid": 0,
+          "links_total": 279,
+          "links_internal_broken": 0,
+          "bold_char_ratio": 0.015898,
+          "italic_char_ratio": 0.073855,
+          "total_chars": 30885,
+          "utb_untranslated": 179,
+          "utb_total_blocks": 359,
+          "utb_ratio": 0.498607
+        },
+        "synctex_roundtrip_hit": true
+      },
+      "bilingual_build": {
+        "success": true,
+        "engine_used": "lualatex",
+        "engines_tried": [
+          "lualatex"
+        ],
+        "compile_attempts": 1,
+        "forced_pass": false,
+        "page_count": 25,
+        "repaired_blocks": 0,
+        "fallback_blocks": 0,
+        "error_count": 0,
+        "sample_errors": [],
+        "synctex_line_records": 733,
+        "synctex_mapped_blocks": 256,
+        "eval": {
+          "text_layer_clean": true,
+          "toc_count": 29,
+          "toc_invalid": 0,
+          "links_total": 522,
+          "links_internal_broken": 0,
+          "bold_char_ratio": 0.020437,
+          "italic_char_ratio": 0.035427,
+          "total_chars": 73052
+        },
+        "synctex_roundtrip_hit": true
+      },
+      "elapsed_seconds": 37.85
+    },
+    {
+      "id": "acm_chi_2612_40848v1",
+      "arxiv_id": "2612.40848v1",
+      "category": "ACM acmart (complex tables + multi-author metadata)",
+      "title": "Understanding User Reliance on AI with Smart Glasses in Procedural Tasks",
+      "document_class": "acmart",
+      "main_tex": "main.tex",
+      "tex_files_total": 11,
+      "tex_files_visited": 10,
+      "include_edges": 10,
+      "bbl_files": 0,
+      "bib_files": 1,
+      "sections_count": 37,
+      "blocks_total": 613,
+      "blocks_translatable": 272,
+      "block_type_counts": {
+        "title": 1,
+        "paragraph": 541,
+        "caption": 16,
+        "heading": 36,
+        "list_item": 12,
+        "table": 7
+      },
+      "tables_total": 7,
+      "three_line_tables": 6,
+      "brain_stats": {
+        "total_translatable": 272,
+        "translated_blocks": 272,
+        "failed_blocks": 0,
+        "tag_failures": 0,
+        "skipped_blocks": 341
+      },
+      "translated_build": {
+        "success": true,
+        "engine_used": "xelatex",
+        "engines_tried": [
+          "xelatex"
+        ],
+        "compile_attempts": 1,
+        "forced_pass": false,
+        "page_count": 16,
+        "repaired_blocks": 0,
+        "fallback_blocks": 0,
+        "error_count": 0,
+        "sample_errors": [],
+        "synctex_line_records": 337,
+        "synctex_mapped_blocks": 167,
+        "eval": {
+          "text_layer_clean": true,
+          "toc_count": 39,
+          "toc_invalid": 0,
+          "links_total": 207,
+          "links_internal_broken": 0,
+          "bold_char_ratio": 0.021075,
+          "italic_char_ratio": 0.148069,
+          "total_chars": 53144,
+          "utb_untranslated": 241,
+          "utb_total_blocks": 389,
+          "utb_ratio": 0.619537
+        },
+        "synctex_roundtrip_hit": true
+      },
+      "bilingual_build": {
+        "success": true,
+        "engine_used": "xelatex",
+        "engines_tried": [
+          "xelatex"
+        ],
+        "compile_attempts": 1,
+        "forced_pass": false,
+        "page_count": 26,
+        "repaired_blocks": 0,
+        "fallback_blocks": 0,
+        "error_count": 0,
+        "sample_errors": [],
+        "synctex_line_records": 532,
+        "synctex_mapped_blocks": 167,
+        "eval": {
+          "text_layer_clean": true,
+          "toc_count": 39,
+          "toc_invalid": 0,
+          "links_total": 387,
+          "links_internal_broken": 0,
+          "bold_char_ratio": 0.069291,
+          "italic_char_ratio": 0.075214,
+          "total_chars": 116840
+        },
+        "synctex_roundtrip_hit": true
+      },
+      "elapsed_seconds": 45.14
+    }
+  ]
+}

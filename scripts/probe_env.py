@@ -111,12 +111,14 @@ def _check_packages() -> dict[str, dict[str, Any]]:
         ("httpx", "httpx"),
         ("pymupdf", "pymupdf"),
         ("pdfplumber", "pdfplumber"),
+        ("pylatexenc", "pylatexenc"),
         ("pytest", "pytest"),
         ("pytest-asyncio", "pytest_asyncio"),
         ("ruff", "ruff"),
         ("app.ir", "app.ir"),
         ("app.db", "app.db"),
         ("app.brain", "app.brain"),
+        ("app.tracks.latex", "app.tracks.latex"),
     ]
     results: dict[str, dict[str, Any]] = {}
     for label, mod_name in specs:
@@ -140,6 +142,8 @@ def _check_packages() -> dict[str, dict[str, Any]]:
                 version = f"schema-v{getattr(mod, 'DB_SCHEMA_VERSION', '1')}"
             elif version is None and mod_name == "app.brain":
                 version = getattr(mod, "PROMPT_VERSION", "ok")
+            elif version is None and mod_name == "app.tracks.latex":
+                version = getattr(mod, "TRACK_A_VERSION", "ok")
             results[label] = {"installed": True, "version": str(version) if version else "unknown"}
         except Exception as exc:
             results[label] = {"installed": False, "version": None, "error": str(exc)}
@@ -240,6 +244,7 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
         "xelatex": _probe_binary(DEFAULT_TEXLIVE_BIN / "xelatex.exe", "xelatex", "--version"),
         "lualatex": _probe_binary(DEFAULT_TEXLIVE_BIN / "lualatex.exe", "lualatex", "--version"),
         "latexmk": _probe_binary(DEFAULT_TEXLIVE_BIN / "latexmk.exe", "latexmk", "--version"),
+        "synctex": _probe_binary(DEFAULT_TEXLIVE_BIN / "synctex.exe", "synctex", "help"),
         "node": _probe_binary(DEFAULT_NODE22_DIR / "node.exe", "node", "--version"),
         "pandoc": _probe_binary(None, "pandoc", "--version"),
         "git": _probe_binary(None, "git", "--version"),
@@ -255,14 +260,21 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
 
     m0_pkgs = ("pydantic", "pymupdf", "pdfplumber", "pytest", "pytest-asyncio", "ruff", "app.ir")
     m1_pkgs = ("httpx", "app.db", "app.brain")
+    m2_pkgs = ("pylatexenc", "app.tracks.latex")
     m0_pkgs_ok = all(packages[k]["installed"] for k in m0_pkgs)
     m1_pkgs_ok = all(packages[k]["installed"] for k in m1_pkgs)
+    m2_pkgs_ok = all(packages[k]["installed"] for k in m2_pkgs)
+    tex_ok = toolchains["latexmk"]["present"] and (
+        toolchains["xelatex"]["present"] or toolchains["lualatex"]["present"]
+    )
     m0_ready = py_info["ok"] and sqlite_info["fts5_enabled"] and m0_pkgs_ok
     m1_ready = m0_ready and m1_pkgs_ok
+    m2_ready = m1_ready and m2_pkgs_ok and tex_ok
 
     return {
         "m0_ready": m0_ready,
         "m1_ready": m1_ready,
+        "m2_ready": m2_ready,
         "python": py_info,
         "sqlite": sqlite_info,
         "packages": packages,
@@ -284,6 +296,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
         "=== PaperTranslator v2 Environment Probe ===",
         f"Overall M0    : {'[OK] READY' if report['m0_ready'] else '[FAIL] NOT READY'}",
         f"Overall M1    : {'[OK] READY' if report.get('m1_ready') else '[FAIL] NOT READY'}",
+        f"Overall M2    : {'[OK] READY' if report.get('m2_ready') else '[FAIL] NOT READY'}",
         f"Python        : {py_tag} {py['version']} ({py['executable']})",
         (
             f"  Isolation   : in_expected_env={py['in_expected_env']}, "
@@ -292,11 +305,11 @@ def format_probe_report(report: dict[str, Any]) -> str:
         ),
         f"SQLite        : {sq_tag} version={sq['sqlite_version']}, fts5={sq['fts5_enabled']}",
         "",
-        "Python Packages (M0 + M1):",
+        "Python Packages (M0 + M1 + M2):",
     ]
     for name, info in report["packages"].items():
         tag = "[OK]" if info["installed"] else "[FAIL]"
-        lines.append(f"  {tag} {name:16s} {info.get('version') or 'missing'}")
+        lines.append(f"  {tag} {name:18s} {info.get('version') or 'missing'}")
 
     lines.append("")
     lines.append("Local Toolchains (reused, never reinstalled):")
@@ -350,7 +363,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         safe_print(format_probe_report(report))
 
-    if args.strict and not (report["m0_ready"] and report.get("m1_ready", False)):
+    if args.strict and not (
+        report["m0_ready"]
+        and report.get("m1_ready", False)
+        and report.get("m2_ready", False)
+    ):
         return 1
     return 0
 
