@@ -13,6 +13,17 @@ dependencies = [
     "pymupdf>=1.24,<2.0",
     "pdfplumber>=0.11,<1.0",
     "pylatexenc>=2.10,<3.0",
+    "uharfbuzz>=0.40",
+    "fonttools>=4.40",
+    "onnxruntime>=1.18",
+    "numpy>=2.0,<2.5",
+    "pillow>=10.0",
+    "rapidocr-onnxruntime>=1.4",
+    "python-docx>=1.1",
+    "python-pptx>=1.0",
+    "lxml>=5.0",
+    "beautifulsoup4>=4.12",
+    "markdown-it-py>=3.0",
 ]
 
 [project.optional-dependencies]

@@ -112,6 +112,17 @@ def _check_packages() -> dict[str, dict[str, Any]]:
         ("pymupdf", "pymupdf"),
         ("pdfplumber", "pdfplumber"),
         ("pylatexenc", "pylatexenc"),
+        ("uharfbuzz", "uharfbuzz"),
+        ("fonttools", "fontTools"),
+        ("onnxruntime", "onnxruntime"),
+        ("numpy", "numpy"),
+        ("pillow", "PIL"),
+        ("rapidocr", "rapidocr_onnxruntime"),
+        ("python-docx", "docx"),
+        ("python-pptx", "pptx"),
+        ("lxml", "lxml"),
+        ("beautifulsoup4", "bs4"),
+        ("markdown-it-py", "markdown_it"),
         ("pytest", "pytest"),
         ("pytest-asyncio", "pytest_asyncio"),
         ("ruff", "ruff"),
@@ -119,6 +130,8 @@ def _check_packages() -> dict[str, dict[str, Any]]:
         ("app.db", "app.db"),
         ("app.brain", "app.brain"),
         ("app.tracks.latex", "app.tracks.latex"),
+        ("app.tracks.pdf", "app.tracks.pdf"),
+        ("app.tracks.formats", "app.tracks.formats"),
     ]
     results: dict[str, dict[str, Any]] = {}
     for label, mod_name in specs:
@@ -144,6 +157,12 @@ def _check_packages() -> dict[str, dict[str, Any]]:
                 version = getattr(mod, "PROMPT_VERSION", "ok")
             elif version is None and mod_name == "app.tracks.latex":
                 version = getattr(mod, "TRACK_A_VERSION", "ok")
+            elif version is None and mod_name == "app.tracks.pdf":
+                version = getattr(mod, "TRACK_B_VERSION", "ok")
+            elif version is None and mod_name == "app.tracks.formats":
+                version = getattr(mod, "TRACK_C_VERSION", "ok")
+            elif version is None and mod_name == "rapidocr_onnxruntime":
+                version = "installed"
             results[label] = {"installed": True, "version": str(version) if version else "unknown"}
         except Exception as exc:
             results[label] = {"installed": False, "version": None, "error": str(exc)}
@@ -261,20 +280,38 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
     m0_pkgs = ("pydantic", "pymupdf", "pdfplumber", "pytest", "pytest-asyncio", "ruff", "app.ir")
     m1_pkgs = ("httpx", "app.db", "app.brain")
     m2_pkgs = ("pylatexenc", "app.tracks.latex")
+    m3_pkgs = (
+        "uharfbuzz",
+        "fonttools",
+        "onnxruntime",
+        "numpy",
+        "pillow",
+        "rapidocr",
+        "python-docx",
+        "python-pptx",
+        "lxml",
+        "beautifulsoup4",
+        "markdown-it-py",
+        "app.tracks.pdf",
+        "app.tracks.formats",
+    )
     m0_pkgs_ok = all(packages[k]["installed"] for k in m0_pkgs)
     m1_pkgs_ok = all(packages[k]["installed"] for k in m1_pkgs)
     m2_pkgs_ok = all(packages[k]["installed"] for k in m2_pkgs)
+    m3_pkgs_ok = all(packages[k]["installed"] for k in m3_pkgs)
     tex_ok = toolchains["latexmk"]["present"] and (
         toolchains["xelatex"]["present"] or toolchains["lualatex"]["present"]
     )
     m0_ready = py_info["ok"] and sqlite_info["fts5_enabled"] and m0_pkgs_ok
     m1_ready = m0_ready and m1_pkgs_ok
     m2_ready = m1_ready and m2_pkgs_ok and tex_ok
+    m3_ready = m2_ready and m3_pkgs_ok
 
     return {
         "m0_ready": m0_ready,
         "m1_ready": m1_ready,
         "m2_ready": m2_ready,
+        "m3_ready": m3_ready,
         "python": py_info,
         "sqlite": sqlite_info,
         "packages": packages,
@@ -297,6 +334,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
         f"Overall M0    : {'[OK] READY' if report['m0_ready'] else '[FAIL] NOT READY'}",
         f"Overall M1    : {'[OK] READY' if report.get('m1_ready') else '[FAIL] NOT READY'}",
         f"Overall M2    : {'[OK] READY' if report.get('m2_ready') else '[FAIL] NOT READY'}",
+        f"Overall M3    : {'[OK] READY' if report.get('m3_ready') else '[FAIL] NOT READY'}",
         f"Python        : {py_tag} {py['version']} ({py['executable']})",
         (
             f"  Isolation   : in_expected_env={py['in_expected_env']}, "
@@ -305,7 +343,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
         ),
         f"SQLite        : {sq_tag} version={sq['sqlite_version']}, fts5={sq['fts5_enabled']}",
         "",
-        "Python Packages (M0 + M1 + M2):",
+        "Python Packages (M0 + M1 + M2 + M3):",
     ]
     for name, info in report["packages"].items():
         tag = "[OK]" if info["installed"] else "[FAIL]"
@@ -367,6 +405,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["m0_ready"]
         and report.get("m1_ready", False)
         and report.get("m2_ready", False)
+        and report.get("m3_ready", False)
     ):
         return 1
     return 0

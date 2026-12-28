@@ -193,10 +193,15 @@ def _translate_plain_segment(seg: str) -> str:
     trailing = seg[len(seg.rstrip()) :]
     core = seg.strip()
     out_parts: list[str] = []
-    tokens = re.findall(r"[A-Za-z][A-Za-z\-']*|\d+(?:\.\d+)?%?|[^A-Za-z0-9]+", core)
+    tokens = re.findall(
+        r"&(?:lt|gt|amp|quot|apos|#\d+|#x[0-9a-fA-F]+);|[A-Za-z][A-Za-z\-']*|\d+(?:\.\d+)?%?|[^A-Za-z0-9&]+|&",
+        core,
+    )
     translated_any_zh = False
     for tok in tokens:
-        if re.match(r"^[A-Za-z]", tok):
+        if tok.startswith("&") and tok.endswith(";"):
+            out_parts.append(tok)
+        elif re.match(r"^[A-Za-z]", tok):
             low = tok.lower()
             if low in _ACADEMIC_LEXICON:
                 zh = _ACADEMIC_LEXICON[low]

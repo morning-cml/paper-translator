@@ -1,0 +1,269 @@
+{
+  "schema_version": "1.0.0",
+  "milestone": "M3",
+  "generated_at_utc": "2026-12-27T16:36:42.727182+00:00",
+  "all_gates_passed": true,
+  "papers_tested": 2,
+  "papers": [
+    {
+      "id": "robot_peer_failures",
+      "title": "Observing a robot peer's failures facilitates students' classroom learning",
+      "v1_notes": "v1 baseline: BIoU=0.515, UTB=6.4%, regression floor BIoU>=0.42 / UTB<=12%",
+      "pages_evaluated": 15,
+      "elapsed_seconds": 74.14,
+      "ir_summary": {
+        "sections_count": 28,
+        "blocks_total": 245,
+        "blocks_translatable": 145,
+        "block_type_counts": {
+          "header_footer": 43,
+          "heading": 28,
+          "paragraph": 107,
+          "title": 1,
+          "caption": 11,
+          "reference": 55
+        },
+        "tables_count": 0,
+        "reference_pages": [
+          12
+        ],
+        "yolo_enabled": true
+      },
+      "brain_stats": {
+        "total_translatable": 145,
+        "translated_blocks": 145,
+        "failed_blocks": 0,
+        "tag_failures": 0
+      },
+      "translated_pdf": {
+        "render": {
+          "blocks_rendered": 146,
+          "table_cells_rendered": 0,
+          "formulas_stamped": 90,
+          "links_reanchored": 211,
+          "links_preserved": 40,
+          "toc_entries_written": 34,
+          "warnings_count": 0
+        },
+        "biou": 0.847267,
+        "biou_matched": 0.933014,
+        "biou_worst_pages": [
+          {
+            "page": 14,
+            "blocks": 8,
+            "out_blocks": 11,
+            "biou": 0.613254,
+            "matched": 0.5
+          },
+          {
+            "page": 0,
+            "blocks": 13,
+            "out_blocks": 11,
+            "biou": 0.714919,
+            "matched": 0.769231
+          },
+          {
+            "page": 9,
+            "blocks": 13,
+            "out_blocks": 15,
+            "biou": 0.754356,
+            "matched": 0.846154
+          }
+        ],
+        "utb_all_pages": {
+          "blocks": 209,
+          "untranslated": 99,
+          "ratio": 0.473684,
+          "per_page_avg": 6.6
+        },
+        "utb_body_pages": {
+          "blocks": 151,
+          "untranslated": 43,
+          "ratio": 0.284768
+        },
+        "utb_body_content": {
+          "blocks": 108,
+          "untranslated": 0,
+          "excluded_header_footer_or_watermark": 43,
+          "ratio": 0.0
+        },
+        "text_layer_clean": true,
+        "max_out_to_src_char_ratio": 0.9811,
+        "max_plumber_to_fitz_char_ratio": 1.0,
+        "links_and_toc": {
+          "toc_retention_ratio": 1.0,
+          "internal_link_retention_ratio": 1.0,
+          "uri_link_retention_ratio": 1.0,
+          "out_toc_invalid": 0,
+          "out_internal_broken": 0
+        },
+        "style_stats": {
+          "bold_ratio_retention": 0.787949,
+          "italic_ratio_retention": 1.877411,
+          "font_size_spread_retention": 0.993691,
+          "out_font_size_mode": 9.5,
+          "src_font_size_mode": 9.5
+        },
+        "out_style_summary": {
+          "bold_char_ratio": 0.043245,
+          "italic_char_ratio": 0.073112,
+          "font_size_mode": 9.5,
+          "font_size_spread": 12.6
+        }
+      },
+      "bilingual_side_by_side_pdf": {
+        "pages": 15,
+        "toc_valid": 34,
+        "toc_invalid": 0,
+        "links_total": 502,
+        "links_internal_valid": 490,
+        "links_internal_broken": 0,
+        "links_uri": 12,
+        "retention_vs_source": {
+          "toc_retention_ratio": 1.0,
+          "internal_link_retention_ratio": 2.0,
+          "uri_link_retention_ratio": 2.0,
+          "out_toc_invalid": 0,
+          "out_internal_broken": 0
+        },
+        "text_layer_clean": true,
+        "warnings_count": 0
+      },
+      "bilingual_html_generated": true
+    },
+    {
+      "id": "music_therapy_chi",
+      "title": "Understanding Human-AI Collaboration in Music Therapy Through Co-Design with Therapists",
+      "v1_notes": "v1 side-by-side bilingual had toc=0, links=0; LinLibertineTB bold",
+      "pages_evaluated": 21,
+      "elapsed_seconds": 86.52,
+      "ir_summary": {
+        "sections_count": 35,
+        "blocks_total": 555,
+        "blocks_translatable": 322,
+        "block_type_counts": {
+          "title": 1,
+          "heading": 35,
+          "paragraph": 290,
+          "list_item": 13,
+          "header_footer": 40,
+          "caption": 12,
+          "table": 2,
+          "quote": 2,
+          "reference": 160
+        },
+        "tables_count": 2,
+        "reference_pages": [
+          14,
+          15,
+          16,
+          17,
+          18,
+          19
+        ],
+        "yolo_enabled": true
+      },
+      "brain_stats": {
+        "total_translatable": 321,
+        "translated_blocks": 321,
+        "failed_blocks": 0,
+        "tag_failures": 0
+      },
+      "translated_pdf": {
+        "render": {
+          "blocks_rendered": 221,
+          "table_cells_rendered": 101,
+          "formulas_stamped": 0,
+          "links_reanchored": 155,
+          "links_preserved": 35,
+          "toc_entries_written": 34,
+          "warnings_count": 0
+        },
+        "biou": 0.662857,
+        "biou_matched": 0.713725,
+        "biou_worst_pages": [
+          {
+            "page": 5,
+            "blocks": 104,
+            "out_blocks": 69,
+            "biou": 0.405549,
+            "matched": 0.355769
+          },
+          {
+            "page": 11,
+            "blocks": 24,
+            "out_blocks": 17,
+            "biou": 0.490704,
+            "matched": 0.5
+          },
+          {
+            "page": 4,
+            "blocks": 29,
+            "out_blocks": 22,
+            "biou": 0.497259,
+            "matched": 0.551724
+          }
+        ],
+        "utb_all_pages": {
+          "blocks": 378,
+          "untranslated": 162,
+          "ratio": 0.428571,
+          "per_page_avg": 7.7143
+        },
+        "utb_body_pages": {
+          "blocks": 222,
+          "untranslated": 16,
+          "ratio": 0.072072
+        },
+        "utb_body_content": {
+          "blocks": 207,
+          "untranslated": 1,
+          "excluded_header_footer_or_watermark": 15,
+          "ratio": 0.004831
+        },
+        "text_layer_clean": true,
+        "max_out_to_src_char_ratio": 1.0,
+        "max_plumber_to_fitz_char_ratio": 1.0,
+        "links_and_toc": {
+          "toc_retention_ratio": 1.0,
+          "internal_link_retention_ratio": 1.0,
+          "uri_link_retention_ratio": 1.0,
+          "out_toc_invalid": 0,
+          "out_internal_broken": 0
+        },
+        "style_stats": {
+          "bold_ratio_retention": 0.903121,
+          "italic_ratio_retention": 1.13486,
+          "font_size_spread_retention": 1.039182,
+          "out_font_size_mode": 9.06,
+          "src_font_size_mode": 9.06
+        },
+        "out_style_summary": {
+          "bold_char_ratio": 0.022168,
+          "italic_char_ratio": 0.172223,
+          "font_size_mode": 9.06,
+          "font_size_spread": 12.2
+        }
+      },
+      "bilingual_side_by_side_pdf": {
+        "pages": 21,
+        "toc_valid": 34,
+        "toc_invalid": 0,
+        "links_total": 380,
+        "links_internal_valid": 312,
+        "links_internal_broken": 0,
+        "links_uri": 68,
+        "retention_vs_source": {
+          "toc_retention_ratio": 1.0,
+          "internal_link_retention_ratio": 2.0,
+          "uri_link_retention_ratio": 2.0,
+          "out_toc_invalid": 0,
+          "out_internal_broken": 0
+        },
+        "text_layer_clean": true,
+        "warnings_count": 0
+      },
+      "bilingual_html_generated": true
+    }
+  ]
+}
