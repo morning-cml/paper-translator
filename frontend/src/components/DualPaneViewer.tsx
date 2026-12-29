@@ -17,7 +17,11 @@ import type { BBox, BlockInspectItem, JobItem, PageMeta } from "../types";
 // Zero-CDN local worker bundled directly by Vite into dist/
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-export type ViewerMode = "dual_pdf" | "bilingual_stream" | "bilingual_pdf";
+export type ViewerMode =
+  | "dual_pdf"
+  | "bilingual_stream"
+  | "bilingual_pdf"
+  | "bilingual_reflow_pdf";
 
 interface DualPaneViewerProps {
   job: JobItem | null;
@@ -244,6 +248,7 @@ export const DualPaneViewer: React.FC<DualPaneViewerProps> = ({
   const [leftNumPages, setLeftNumPages] = useState(0);
   const [rightNumPages, setRightNumPages] = useState(0);
   const [biNumPages, setBiNumPages] = useState(0);
+  const [reflowNumPages, setReflowNumPages] = useState(0);
   const [zoom, setZoom] = useState(1.15);
   const [syncScroll, setSyncScroll] = useState(true);
   const [showOverlays, setShowOverlays] = useState(true);
@@ -258,19 +263,24 @@ export const DualPaneViewer: React.FC<DualPaneViewerProps> = ({
   const handleLeftNumPages = useCallback((n: number) => setLeftNumPages(n), []);
   const handleRightNumPages = useCallback((n: number) => setRightNumPages(n), []);
   const handleBiNumPages = useCallback((n: number) => setBiNumPages(n), []);
+  const handleReflowNumPages = useCallback((n: number) => setReflowNumPages(n), []);
 
   const numPages = useMemo(() => {
     if (viewerMode === "bilingual_pdf") {
       return Math.max(1, biNumPages);
     }
+    if (viewerMode === "bilingual_reflow_pdf") {
+      return Math.max(1, reflowNumPages);
+    }
     return Math.max(1, leftNumPages, rightNumPages, pages.length);
-  }, [viewerMode, biNumPages, leftNumPages, rightNumPages, pages.length]);
+  }, [viewerMode, biNumPages, reflowNumPages, leftNumPages, rightNumPages, pages.length]);
 
   useEffect(() => {
     setCurrentPage(1);
     setLeftNumPages(0);
     setRightNumPages(0);
     setBiNumPages(0);
+    setReflowNumPages(0);
   }, [job?.job_id]);
 
   useEffect(() => {
@@ -278,6 +288,10 @@ export const DualPaneViewer: React.FC<DualPaneViewerProps> = ({
   }, [numPages]);
 
   // Jump page when user clicks a block on another page
+  useEffect(() => {
+    setCurrentPage((p) => Math.min(Math.max(1, p), numPages));
+  }, [numPages, viewerMode]);
+
   useEffect(() => {
     if (!selectedBlockId) return;
     const found = blocks.find((b) => b.block_id === selectedBlockId);
@@ -367,6 +381,7 @@ export const DualPaneViewer: React.FC<DualPaneViewerProps> = ({
   const origPdfUrl = job.artifacts?.original_pdf?.url ?? null;
   const trPdfUrl = job.artifacts?.translated_pdf?.url ?? null;
   const biPdfUrl = job.artifacts?.bilingual_pdf?.url ?? null;
+  const reflowPdfUrl = job.artifacts?.bilingual_reflow_pdf?.url ?? null;
   const effectiveMode: ViewerMode =
     viewerMode === "dual_pdf" && !origPdfUrl && !trPdfUrl ? "bilingual_stream" : viewerMode;
 
@@ -545,6 +560,27 @@ export const DualPaneViewer: React.FC<DualPaneViewerProps> = ({
             scrollRef={rightScrollRef}
             onScroll={() => {}}
             onNumPages={handleBiNumPages}
+            onHoverBlock={() => {}}
+            onSelectBlock={onSelectBlock}
+          />
+        </div>
+      )}
+
+      {effectiveMode === "bilingual_reflow_pdf" && (
+        <div className="dual-pane-single">
+          <PdfCanvasPane
+            title={`流式双语精读 PDF (Auto-Paginated · ${job.target_lang.toUpperCase()})`}
+            pdfUrl={reflowPdfUrl}
+            pageNumber={currentPage}
+            zoom={zoom}
+            pageMeta={null}
+            overlays={[]}
+            selectedBlockId={selectedBlockId}
+            hoveredBlockId={null}
+            showOverlays={false}
+            scrollRef={rightScrollRef}
+            onScroll={() => {}}
+            onNumPages={handleReflowNumPages}
             onHoverBlock={() => {}}
             onSelectBlock={onSelectBlock}
           />

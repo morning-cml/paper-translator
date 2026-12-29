@@ -20,6 +20,7 @@ interface SidebarQueueProps {
   defaultTargetLang: string;
   defaultPauseGlossary?: boolean;
   defaultEnableCritic?: boolean;
+  defaultEnableVlm?: boolean;
   onSelectJob: (jobId: string) => void;
   onUploadFile: (file: File, opts: SubmitOptions) => Promise<void>;
   onSubmitArxiv: (ref: string, opts: SubmitOptions) => Promise<void>;
@@ -57,6 +58,7 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
   defaultTargetLang,
   defaultPauseGlossary = false,
   defaultEnableCritic = false,
+  defaultEnableVlm = false,
   onSelectJob,
   onUploadFile,
   onSubmitArxiv,
@@ -77,11 +79,13 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
   const [bilingualLayout, setBilingualLayout] = useState<BilingualLayout>("side_by_side");
   const [pauseGlossary, setPauseGlossary] = useState(defaultPauseGlossary);
   const [enableCritic, setEnableCritic] = useState(defaultEnableCritic);
+  const [enableVlm, setEnableVlm] = useState(defaultEnableVlm);
   const userTouchedRef = useRef({
     sourceLang: false,
     targetLang: false,
     pauseGlossary: false,
     enableCritic: false,
+    enableVlm: false,
   });
 
   useEffect(() => {
@@ -108,12 +112,19 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
     }
   }, [defaultEnableCritic]);
 
+  useEffect(() => {
+    if (!userTouchedRef.current.enableVlm) {
+      setEnableVlm(defaultEnableVlm);
+    }
+  }, [defaultEnableVlm]);
+
   const currentOpts: SubmitOptions = {
     source_lang: sourceLang,
     target_lang: targetLang,
     domain,
     pause_for_glossary_review: pauseGlossary,
     enable_critic: enableCritic,
+    enable_vlm: enableVlm,
     bilingual_layout: bilingualLayout,
   };
 
@@ -273,6 +284,17 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
                 }}
               />
               二遍 Critic
+            </label>
+            <label title="对 PDF 复杂表格、扫描公式与图内文字启用高 DPI 视觉模型增强">
+              <input
+                type="checkbox"
+                checked={enableVlm}
+                onChange={(e) => {
+                  userTouchedRef.current.enableVlm = true;
+                  setEnableVlm(e.target.checked);
+                }}
+              />
+              VLM 视觉增强
             </label>
           </div>
         </div>

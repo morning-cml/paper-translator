@@ -32,6 +32,12 @@ from .layout import (
     to_visual_rect,
 )
 from .pipeline import PdfPipelineOptions, PdfTranslationResult, TrackBPdfPipeline
+from .reflow import (
+    ReflowPdfOptions,
+    ReflowPdfReport,
+    render_bilingual_reflow_pdf,
+    sanitize_href,
+)
 from .renderer import (
     BilingualLayout,
     PdfRenderOptions,
@@ -55,8 +61,18 @@ from .tables import (
     detect_page_tables,
     is_translatable_table_cell_text,
 )
+from .vlm import (
+    VlmCandidateRegion,
+    VlmEnhancementOptions,
+    VlmEnhancementReport,
+    VlmRegionKind,
+    create_vlm_client_from_config,
+    crop_region_png,
+    enhance_pdf_ir_with_vlm,
+    identify_vlm_hard_regions,
+)
 
-TRACK_B_VERSION = "1.0.0"
+TRACK_B_VERSION = "1.1.0"
 
 __all__ = [
     "TRACK_B_VERSION",
@@ -73,15 +89,23 @@ __all__ = [
     "PdfRenderReport",
     "PdfTranslationResult",
     "ReferenceStateMachine",
+    "ReflowPdfOptions",
+    "ReflowPdfReport",
     "ScannedPageOCR",
     "ShapedRun",
     "StaticFontFace",
     "TrackBPdfPipeline",
+    "VlmCandidateRegion",
+    "VlmEnhancementOptions",
+    "VlmEnhancementReport",
+    "VlmRegionKind",
     "atomic_save_fitz_doc",
     "atomic_write_bytes",
     "build_bilingual_pdf",
     "build_table_grid_from_tokens",
     "clamp_visual_rect",
+    "create_vlm_client_from_config",
+    "crop_region_png",
     "detect_block_alignment",
     "detect_bold",
     "detect_booktabs_regions",
@@ -89,9 +113,11 @@ __all__ = [
     "detect_monospace",
     "detect_page_tables",
     "detect_running_header_footer_fingerprints",
+    "enhance_pdf_ir_with_vlm",
     "extract_pdf_to_ir",
     "fit_spans_in_box",
     "get_default_font_engine",
+    "identify_vlm_hard_regions",
     "is_header_or_footer_block",
     "is_scanned_page",
     "is_translatable_table_cell_text",
@@ -100,9 +126,11 @@ __all__ = [
     "named_dest_to_visual_point",
     "order_boxes_reading_flow",
     "render_bilingual_html",
+    "render_bilingual_reflow_pdf",
     "render_translated_pdf",
     "rerender_pdf_pages",
     "resolve_yolo_model_path",
+    "sanitize_href",
     "split_spans_for_anchors",
     "to_unrotated_rect",
     "to_visual_rect",

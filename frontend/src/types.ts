@@ -93,6 +93,17 @@ export interface JobItem {
   output_mode?: string;
   pause_for_glossary_review?: boolean;
   enable_critic?: boolean;
+  enable_vlm?: boolean;
+  vlm_report?: {
+    enabled: boolean;
+    candidates_found: number;
+    regions_processed: number;
+    tables_enhanced: number;
+    equations_enhanced: number;
+    figures_enhanced: number;
+    fallbacks: number;
+    warnings: string[];
+  } | null;
   artifact_version?: number;
   partial_render_count?: number;
   last_rendered_pages?: number[];
@@ -174,6 +185,11 @@ export interface BlockInspectItem {
   has_override: boolean;
   override_note: string;
   failed: boolean;
+  vlm_enhanced?: boolean;
+  vlm_latex?: string | null;
+  vlm_description?: string | null;
+  vlm_figure_annotations?: Array<{ source: string; translated: string; role: string }> | null;
+  vlm_figure_summary?: string | null;
 }
 
 export interface PageMeta {
@@ -201,6 +217,7 @@ export interface PartialWritebackResult {
   render_time_ms: number;
   translated_pdf_path: string | null;
   bilingual_pdf_path: string | null;
+  bilingual_reflow_pdf_path: string | null;
   bilingual_html_path: string | null;
   warnings: string[];
 }
@@ -267,6 +284,16 @@ export interface AppConfigState {
   enable_critic: boolean;
   critic_model: string;
   critic_mode: "all" | "flagged_only";
+  enable_vlm: boolean;
+  vlm_provider: string;
+  vlm_api_key: string;
+  vlm_api_key_set: boolean;
+  vlm_api_key_masked: string;
+  vlm_base_url: string;
+  vlm_model: string;
+  vlm_dpi: number;
+  vlm_max_regions_per_doc: number;
+  vlm_timeout_seconds: number;
   use_tm_cache: boolean;
   proxy: string;
   use_system_proxy: boolean;

@@ -35,6 +35,7 @@ class LocalPathSubmitRequest(BaseModel):
     output_mode: str = "dual_pdf"
     enable_yolo: bool = True
     enable_ocr: bool = True
+    enable_vlm: bool | None = None
     main_tex: str | None = None
     title: str | None = None
     provider: str | None = None
@@ -123,6 +124,15 @@ class ConfigUpdateRequest(BaseModel):
     enable_critic: bool | None = None
     critic_model: str | None = None
     critic_mode: str | None = None
+    enable_vlm: bool | None = None
+    vlm_provider: str | None = None
+    vlm_api_key: str | None = None
+    clear_vlm_api_key: bool = False
+    vlm_base_url: str | None = None
+    vlm_model: str | None = None
+    vlm_dpi: int | None = Field(default=None, ge=120, le=400)
+    vlm_max_regions_per_doc: int | None = Field(default=None, ge=1, le=200)
+    vlm_timeout_seconds: float | None = Field(default=None, gt=0.0)
     use_tm_cache: bool | None = None
     proxy: str | None = None
     use_system_proxy: bool | None = None
@@ -154,6 +164,8 @@ def serialize_job_bundle(
         data["output_mode"] = m["output_mode"]
         data["pause_for_glossary_review"] = m["pause_for_glossary_review"]
         data["enable_critic"] = m["enable_critic"]
+        data["enable_vlm"] = m.get("enable_vlm", False)
+        data["vlm_report"] = m.get("vlm_report")
         data["artifact_version"] = m["artifact_version"]
         data["partial_render_count"] = m["partial_render_count"]
         data["last_rendered_pages"] = m["last_rendered_pages"]
@@ -167,6 +179,7 @@ def serialize_job_bundle(
             ("original_pdf", "original_pdf_path"),
             ("translated_pdf", "translated_pdf_path"),
             ("bilingual_pdf", "bilingual_pdf_path"),
+            ("bilingual_reflow_pdf", "bilingual_reflow_pdf_path"),
             ("bilingual_html", "bilingual_html_path"),
             ("translated_output", "translated_output_path"),
             ("bilingual_output", "bilingual_output_path"),

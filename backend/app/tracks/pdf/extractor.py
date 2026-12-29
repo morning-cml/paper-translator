@@ -2013,6 +2013,9 @@ def extract_pdf_to_ir(
                         plumber_page=ppage,
                         page_links=page_links,
                     )
+                    if ppage is not None:
+                        with contextlib.suppress(Exception):
+                            ppage.flush_cache()
 
             # Filter out lines whose centers fall inside reconstructed tables (table cells own them)
             table_boxes = [t.bbox for t in detected_tables]
@@ -2035,6 +2038,12 @@ def extract_pdf_to_ir(
                 yolo_regions=yolo_regions,
                 is_ocr=scanned,
             )
+            # Release per-character bbox lists once line/formula/block grouping finishes so
+            # 100+ page extractions stay tightly bounded in RAM.
+            for rb in raw_blocks:
+                for ln in rb.lines:
+                    for sp in ln.spans:
+                        sp.char_bboxes = None
 
             # Collect margin texts for cross-page running header/footer fingerprinting (#14)
             margins: list[str] = []
@@ -2052,10 +2061,14 @@ def extract_pdf_to_ir(
             page_margin_texts.append(margins)
 
             # Collect visual obstacle boxes (figures, tables, isolate_formulas, raster images)
+            # and dedicated figure/diagram regions for optional VLM enhancement.
             obstacles: list[tuple[float, float, float, float]] = []
+            figure_boxes: list[tuple[float, float, float, float]] = []
             for reg in yolo_regions:
                 if reg.label in {"figure", "table", "isolate_formula"}:
                     obstacles.append(reg.bbox.as_tuple())
+                if reg.label == "figure":
+                    figure_boxes.append(reg.bbox.as_tuple())
             for tbl in detected_tables:
                 obstacles.append(tbl.bbox.as_tuple())
             for img in page.get_images(full=True):
@@ -2065,6 +2078,13 @@ def extract_pdf_to_ir(
                         # Skip full-page background scan image so OCR blocks aren't blocked
                         if vb.area < pw * ph * 0.65 and vb.width >= 15.0 and vb.height >= 15.0:
                             obstacles.append(vb.as_tuple())
+                            if vb.width >= 60.0 and vb.height >= 45.0:
+                                fig_t = vb.as_tuple()
+                                if not any(
+                                    BBox(x0=f[0], y0=f[1], x1=f[2], y1=f[3]).iou(vb) >= 0.5
+                                    for f in figure_boxes
+                                ):
+                                    figure_boxes.append(fig_t)
                 except Exception:
                     continue
 
@@ -2080,6 +2100,7 @@ def extract_pdf_to_ir(
                     "raw_blocks": raw_blocks,
                     "links": page_links,
                     "obstacles": obstacles,
+                    "figure_boxes": figure_boxes,
                 }
             )
 
@@ -2394,12 +2415,18 @@ def extract_pdf_to_ir(
                     block_ids=page_block_ids,
                     metadata={
                         "obstacles": pdata["obstacles"],
+                        "figure_boxes": pdata.get("figure_boxes", []),
                         "raw_links": raw_links_meta,
                         "yolo_count": len(yolo_regions),
                         "table_count": len(pdata["tables"]),
                     },
                 )
             )
+            # Free transient raw extraction buffers for this page promptly (100+ page memory bound)
+            pdata["raw_blocks"] = []
+            pdata["links"] = []
+            pdata["tables"] = []
+            pdata["yolo_regions"] = []
 
         # Pass 3: Cross-column & cross-page continuation merging (#15)
         if opts.merge_cross_column:

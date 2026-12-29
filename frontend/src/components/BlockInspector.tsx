@@ -172,6 +172,39 @@ export const BlockInspector: React.FC<BlockInspectorProps> = ({
           </div>
         )}
 
+        {(block.vlm_latex || (block.vlm_figure_annotations && block.vlm_figure_annotations.length > 0) || block.vlm_figure_summary) && (
+          <div className="inspector-section">
+            <div className="inspector-label">
+              <span>VLM 视觉增强解析结果</span>
+              <span className="chip chip-completed">VLM</span>
+            </div>
+            {block.vlm_latex && (
+              <div className="code-snippet" style={{ marginBottom: 4 }}>
+                {block.vlm_latex}
+              </div>
+            )}
+            {block.vlm_description && (
+              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 4 }}>
+                {block.vlm_description}
+              </div>
+            )}
+            {block.vlm_figure_summary && (
+              <div style={{ fontSize: 12, color: "var(--text)", marginBottom: 4 }}>
+                {block.vlm_figure_summary}
+              </div>
+            )}
+            {block.vlm_figure_annotations && block.vlm_figure_annotations.length > 0 && (
+              <div className="term-pill-list">
+                {block.vlm_figure_annotations.map((a, idx) => (
+                  <span key={`${a.source}_${idx}`} className="term-pill">
+                    {a.source} → {a.translated}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {block.qa_report && (
           <div className="inspector-section">
             <div className="inspector-label">

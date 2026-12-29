@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -356,6 +357,7 @@ def evaluate_text_layer_cleanliness(
     pdf_path: str | Path,
     *,
     max_pages: int | None = None,
+    page_indices: Sequence[int] | None = None,
     oob_margin_pt: float = OOB_MARGIN_PT,
     suspicious_ratio: float = PLUMBER_TO_FITZ_SUSPICIOUS_RATIO,
 ) -> dict[str, Any]:
@@ -373,11 +375,16 @@ def evaluate_text_layer_cleanliness(
 
     try:
         with pdfplumber.open(str(pdf_path)) as plumber_doc:
-            limit = min(len(fitz_doc), len(plumber_doc.pages))
-            if max_pages is not None:
-                limit = min(limit, max_pages)
+            total_avail = min(len(fitz_doc), len(plumber_doc.pages))
+            if page_indices is not None:
+                target_pages = sorted({int(p) for p in page_indices if 0 <= int(p) < total_avail})
+                if max_pages is not None:
+                    target_pages = target_pages[:max_pages]
+            else:
+                limit = total_avail if max_pages is None else min(total_avail, max_pages)
+                target_pages = list(range(limit))
 
-            for pno in range(limit):
+            for pno in target_pages:
                 fpage = fitz_doc[pno]
                 ppage = plumber_doc.pages[pno]
                 pw = float(ppage.width)
@@ -386,6 +393,7 @@ def evaluate_text_layer_cleanliness(
                 f_words = fpage.get_text("words")
                 p_words = ppage.extract_words()
                 xobjs = fpage.get_xobjects()
+                ppage.flush_cache()
 
                 n_fitz = len(f_words)
                 n_plumber = len(p_words)

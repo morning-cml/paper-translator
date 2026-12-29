@@ -56,6 +56,7 @@ from app.tracks.latex.pipeline import LatexPipelineOptions, TrackALatexPipeline
 from app.tracks.latex.synctex import SyncTexIndex
 from app.tracks.pdf.extractor import PdfExtractionOptions, extract_pdf_to_ir
 from app.tracks.pdf.fonts import FontFallbackEngine, get_default_font_engine
+from app.tracks.pdf.reflow import ReflowPdfOptions, render_bilingual_reflow_pdf
 from app.tracks.pdf.renderer import (
     BilingualLayout,
     PdfRenderOptions,
@@ -64,6 +65,12 @@ from app.tracks.pdf.renderer import (
     render_translated_pdf,
     rerender_pdf_pages,
     update_bilingual_pdf_pages,
+)
+from app.tracks.pdf.vlm import (
+    VlmEnhancementOptions,
+    VlmEnhancementReport,
+    create_vlm_client_from_config,
+    enhance_pdf_ir_with_vlm,
 )
 
 from .events import EventBus
@@ -95,6 +102,7 @@ class JobSubmissionOptions(BaseModel):
     output_mode: str = "dual_pdf"
     enable_yolo: bool = True
     enable_ocr: bool = True
+    enable_vlm: bool | None = None
     main_tex: str | None = None
     title: str | None = None
     provider: str | None = None
@@ -110,6 +118,7 @@ class PartialWritebackResult(BaseModel):
     render_time_ms: float = 0.0
     translated_pdf_path: str | None = None
     bilingual_pdf_path: str | None = None
+    bilingual_reflow_pdf_path: str | None = None
     bilingual_html_path: str | None = None
     warnings: list[str] = Field(default_factory=list)
 
@@ -320,18 +329,22 @@ class WorkbenchService:
         path_whitelist: PathWhitelist,
         event_bus: EventBus | None = None,
         llm_client_factory: LLMClientFactory | None = None,
+        vlm_client_factory: LLMClientFactory | None = None,
         http_client: httpx.AsyncClient | None = None,
         font_engine: FontFallbackEngine | None = None,
         config_path: Path | None = None,
+        reflow_sync_max_pages: int = 30,
     ) -> None:
         self.db = db
         self.workspace = workspace
         self.path_whitelist = path_whitelist
         self.event_bus = event_bus or EventBus()
         self.llm_client_factory = llm_client_factory or default_llm_client_factory
+        self.vlm_client_factory = vlm_client_factory
         self.http_client = http_client
         self._font_engine = font_engine
         self.config_path = config_path
+        self.reflow_sync_max_pages = max(0, int(reflow_sync_max_pages))
 
         self.job_store = JobQueueStore(db)
         self.glossary_store = GlossaryStore(db)
@@ -475,8 +488,13 @@ class WorkbenchService:
             explicit["provider"] = options.provider
         if options.model:
             explicit["model"] = options.model
+        if options.enable_vlm is not None:
+            explicit["enable_vlm"] = bool(options.enable_vlm)
 
         cfg = self.load_effective_config(explicit)
+        eff_enable_vlm = (
+            bool(options.enable_vlm) if options.enable_vlm is not None else bool(cfg.enable_vlm)
+        )
         cfg_snap = cfg.redacted_dict()
         cfg_snap.update(
             {
@@ -484,6 +502,7 @@ class WorkbenchService:
                 "output_mode": options.output_mode,
                 "enable_yolo": options.enable_yolo,
                 "enable_ocr": options.enable_ocr,
+                "enable_vlm": eff_enable_vlm,
                 "main_tex": options.main_tex,
                 "track": track.value,
             }
@@ -511,6 +530,7 @@ class WorkbenchService:
             output_mode=options.output_mode,
             enable_yolo=options.enable_yolo,
             enable_ocr=options.enable_ocr,
+            enable_vlm=eff_enable_vlm,
             enable_critic=options.enable_critic,
             pause_for_glossary_review=options.pause_for_glossary_review,
         )
@@ -848,7 +868,7 @@ class WorkbenchService:
         except Exception as exc:
             safe_err = redact_secrets(
                 f"{type(exc).__name__}: {exc}",
-                [cfg.api_key],
+                [cfg.api_key, cfg.vlm_api_key],
             )
             await asyncio.to_thread(
                 self.job_store.update_job,
@@ -940,6 +960,70 @@ class WorkbenchService:
             )
             return
 
+        # Optional VLM hard-region enhancement channel (tables / equations / figures)
+        vlm_warnings: list[str] = []
+        if manifest.enable_vlm:
+            self.event_bus.publish(
+                "stage_changed",
+                job_id=job.job_id,
+                doc_id=doc_ir.doc_id,
+                data={"stage": "vlm", "track": TrackType.PDF.value},
+            )
+            vlm_client: AsyncLLMClient | None = None
+            owns_vlm = False
+            vlm_rep: VlmEnhancementReport | None = None
+            try:
+                if self.vlm_client_factory is not None:
+                    vlm_client = self.vlm_client_factory(cfg, self.db)
+                    owns_vlm = True
+                else:
+                    conn = cfg.resolve_vlm_connection()
+                    if conn["can_reuse_main_client"]:
+                        vlm_client = brain.llm_client
+                    else:
+                        vlm_client = create_vlm_client_from_config(cfg, self.db)
+                        owns_vlm = True
+            except Exception as exc:
+                safe_vlm_err = redact_secrets(
+                    f"{type(exc).__name__}: {exc}",
+                    [cfg.api_key, cfg.vlm_api_key],
+                )
+                vlm_rep = VlmEnhancementReport(
+                    enabled=True,
+                    fallbacks=1,
+                    warnings=[f"VLM init fallback: {safe_vlm_err}"],
+                )
+
+            if vlm_client is not None:
+                try:
+                    vlm_opts = VlmEnhancementOptions(
+                        enabled=True,
+                        source_lang=doc_ir.metadata.source_lang,
+                        target_lang=cfg.target_lang,
+                        model=cfg.vlm_model or None,
+                        dpi=cfg.vlm_dpi,
+                        max_regions=cfg.vlm_max_regions_per_doc,
+                        timeout_seconds=cfg.vlm_timeout_seconds,
+                    )
+                    vlm_rep = await enhance_pdf_ir_with_vlm(
+                        doc_ir,
+                        src_pdf,
+                        vlm_client,
+                        options=vlm_opts,
+                        job_id=job.job_id,
+                        cancel_event=cancel_event,
+                        secrets_to_redact=[cfg.api_key, cfg.vlm_api_key],
+                    )
+                finally:
+                    if owns_vlm:
+                        with contextlib.suppress(Exception):
+                            await vlm_client.aclose()
+
+            if vlm_rep is not None:
+                manifest.vlm_report = vlm_rep.model_dump(mode="json")
+                vlm_warnings.extend(vlm_rep.warnings)
+                await asyncio.to_thread(doc_ir.save_json_atomic, ir_path)
+
         await self._render_pdf_outputs(
             job_id=job.job_id,
             doc_ir=doc_ir,
@@ -947,6 +1031,7 @@ class WorkbenchService:
             tr_result=tr_result,
             target_lang=cfg.target_lang,
             out_dir=out_dir,
+            extra_warnings=vlm_warnings,
         )
 
     async def _render_pdf_outputs(
@@ -958,6 +1043,7 @@ class WorkbenchService:
         tr_result: TranslationRunResult | None,
         target_lang: str,
         out_dir: Path,
+        extra_warnings: list[str] | None = None,
     ) -> None:
         self.event_bus.publish(
             "stage_changed",
@@ -974,6 +1060,7 @@ class WorkbenchService:
             else "side_by_side"
         )
         bi_pdf_path = out_dir / f"{stem}_bilingual_{bi_layout}_{target_lang}.pdf"
+        reflow_pdf_path = out_dir / f"{stem}_bilingual_reflow_{target_lang}.pdf"
         bi_html_path = out_dir / f"{stem}_bilingual_{target_lang}.html"
 
         render_opts = PdfRenderOptions(target_lang=target_lang)
@@ -991,6 +1078,16 @@ class WorkbenchService:
             tr_report.output_path,
             bi_pdf_path,
             layout=bi_layout,
+        )
+        reflow_report = await asyncio.to_thread(
+            render_bilingual_reflow_pdf,
+            doc_ir,
+            reflow_pdf_path,
+            options=ReflowPdfOptions(
+                source_lang=doc_ir.metadata.source_lang,
+                target_lang=target_lang,
+            ),
+            font_engine=self.font_engine,
         )
         html_out = await asyncio.to_thread(render_bilingual_html, doc_ir, bi_html_path)
 
@@ -1015,12 +1112,19 @@ class WorkbenchService:
 
         manifest.translated_pdf_path = tr_report.output_path
         manifest.bilingual_pdf_path = bi_report.output_path
+        manifest.bilingual_reflow_pdf_path = reflow_report.output_path
+        manifest.bilingual_reflow_dirty = False
         manifest.bilingual_html_path = str(html_out)
         manifest.translated_output_path = tr_report.output_path
         manifest.bilingual_output_path = bi_report.output_path
         manifest.qa_summary = qa_summary
         manifest.failed_block_ids = failed_ids
-        manifest.warnings = [*tr_report.warnings, *bi_report.warnings]
+        manifest.warnings = [
+            *(extra_warnings or []),
+            *tr_report.warnings,
+            *bi_report.warnings,
+            *reflow_report.warnings,
+        ]
         manifest.artifact_version += 1
         manifest.last_rendered_pages = list(tr_report.rendered_page_indices)
         await asyncio.to_thread(self.workspace.save_manifest, manifest)
@@ -1188,6 +1292,16 @@ class WorkbenchService:
             parsed.doc,
             out_dir / f"{stem}_bilingual_{cfg.target_lang}.html",
         )
+        reflow_rep = await asyncio.to_thread(
+            render_bilingual_reflow_pdf,
+            parsed.doc,
+            out_dir / f"{stem}_bilingual_reflow_{cfg.target_lang}.pdf",
+            options=ReflowPdfOptions(
+                source_lang=parsed.doc.metadata.source_lang,
+                target_lang=cfg.target_lang,
+            ),
+            font_engine=self.font_engine,
+        )
 
         matcher = await asyncio.to_thread(
             self.glossary_store.build_matcher,
@@ -1216,6 +1330,8 @@ class WorkbenchService:
         )
         manifest.translated_pdf_path = tr_pdf
         manifest.bilingual_pdf_path = bi_pdf
+        manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
+        manifest.bilingual_reflow_dirty = False
         manifest.bilingual_html_path = str(bi_html_out)
         manifest.translated_output_path = tr_pdf
         manifest.bilingual_output_path = bi_pdf
@@ -1349,6 +1465,16 @@ class WorkbenchService:
             parsed.doc,
             out_dir / f"{stem}_bilingual_{cfg.target_lang}.html",
         )
+        reflow_rep = await asyncio.to_thread(
+            render_bilingual_reflow_pdf,
+            parsed.doc,
+            out_dir / f"{stem}_bilingual_reflow_{cfg.target_lang}.pdf",
+            options=ReflowPdfOptions(
+                source_lang=parsed.doc.metadata.source_lang,
+                target_lang=cfg.target_lang,
+            ),
+            font_engine=self.font_engine,
+        )
 
         matcher = await asyncio.to_thread(
             self.glossary_store.build_matcher,
@@ -1367,6 +1493,8 @@ class WorkbenchService:
 
         manifest.translated_output_path = str(tr_out)
         manifest.bilingual_output_path = str(bi_out)
+        manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
+        manifest.bilingual_reflow_dirty = False
         manifest.bilingual_html_path = str(bi_html)
         manifest.qa_summary = qa_summary
         manifest.failed_block_ids = failed_ids
@@ -1523,6 +1651,11 @@ class WorkbenchService:
             "has_override": ov is not None,
             "override_note": ov.note if ov is not None else "",
             "failed": is_failed,
+            "vlm_enhanced": bool(block.metadata.get("vlm_enhanced", False)),
+            "vlm_latex": block.metadata.get("vlm_latex"),
+            "vlm_description": block.metadata.get("vlm_description"),
+            "vlm_figure_annotations": block.metadata.get("vlm_figure_annotations"),
+            "vlm_figure_summary": block.metadata.get("vlm_figure_summary"),
         }
 
     def inspect_blocks(
@@ -1686,6 +1819,28 @@ class WorkbenchService:
 
             html_out = await asyncio.to_thread(render_bilingual_html, doc, bi_html)
             manifest.bilingual_html_path = str(html_out)
+            reflow_pdf = Path(
+                manifest.bilingual_reflow_pdf_path
+                or (out_dir / f"{stem}_bilingual_reflow_{job.target_lang}.pdf")
+            )
+            if len(doc.pages) <= self.reflow_sync_max_pages:
+                reflow_rep = await asyncio.to_thread(
+                    render_bilingual_reflow_pdf,
+                    doc,
+                    reflow_pdf,
+                    options=ReflowPdfOptions(
+                        source_lang=doc.metadata.source_lang,
+                        target_lang=job.target_lang,
+                    ),
+                    font_engine=self.font_engine,
+                )
+                warnings.extend(reflow_rep.warnings)
+                manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
+                manifest.bilingual_reflow_dirty = False
+            else:
+                # Defer full multi-page reflow rebuild on large documents (>30p) so single-block
+                # edits stay sub-second; refreshed lazily on view/export via ensure_artifact_fresh.
+                manifest.bilingual_reflow_dirty = True
             manifest.partial_render_count += 1
             manifest.last_rendered_pages = rerendered_pages
 
@@ -1747,6 +1902,17 @@ class WorkbenchService:
                     out_dir / f"{stem}_bilingual_{job.target_lang}.html",
                 )
                 manifest.bilingual_html_path = str(bi_html_out)
+                reflow_rep = await asyncio.to_thread(
+                    render_bilingual_reflow_pdf,
+                    parsed.doc,
+                    out_dir / f"{stem}_bilingual_reflow_{job.target_lang}.pdf",
+                    options=ReflowPdfOptions(
+                        source_lang=parsed.doc.metadata.source_lang,
+                        target_lang=job.target_lang,
+                    ),
+                    font_engine=self.font_engine,
+                )
+                manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
                 manifest.partial_render_count += 1
             finally:
                 with contextlib.suppress(Exception):
@@ -1788,8 +1954,19 @@ class WorkbenchService:
                 parsed.doc,
                 out_dir / f"{stem}_bilingual_{job.target_lang}.html",
             )
+            reflow_rep = await asyncio.to_thread(
+                render_bilingual_reflow_pdf,
+                parsed.doc,
+                out_dir / f"{stem}_bilingual_reflow_{job.target_lang}.pdf",
+                options=ReflowPdfOptions(
+                    source_lang=parsed.doc.metadata.source_lang,
+                    target_lang=job.target_lang,
+                ),
+                font_engine=self.font_engine,
+            )
             manifest.translated_output_path = str(tr_out)
             manifest.bilingual_output_path = str(bi_out)
+            manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
             manifest.bilingual_html_path = str(bi_html)
             manifest.partial_render_count += 1
 
@@ -1838,6 +2015,7 @@ class WorkbenchService:
             render_time_ms=elapsed_ms,
             translated_pdf_path=manifest.translated_pdf_path,
             bilingual_pdf_path=manifest.bilingual_pdf_path,
+            bilingual_reflow_pdf_path=manifest.bilingual_reflow_pdf_path,
             bilingual_html_path=manifest.bilingual_html_path,
             warnings=warnings,
         )
@@ -2179,7 +2357,9 @@ class WorkbenchService:
                 for p in res["block"].get("page_indices", ()):
                     affected_pages.add(int(p))
             except Exception as exc:
-                errors[bid] = redact_secrets(f"{type(exc).__name__}: {exc}", [cfg.api_key])
+                errors[bid] = redact_secrets(
+                    f"{type(exc).__name__}: {exc}", [cfg.api_key, cfg.vlm_api_key]
+                )
 
         writeback: PartialWritebackResult | None = None
         if rerender and retried:
@@ -2205,6 +2385,51 @@ class WorkbenchService:
     # Artifact Resolution & Export
     # ------------------------------------------------------------------
 
+    async def ensure_artifact_fresh(self, job_id: str, artifact_kind: str) -> Path:
+        """Ensure lazy artifacts (e.g., large-doc reflow PDF after partial edits) are fresh."""
+        if artifact_kind == "bilingual_reflow_pdf":
+            manifest_peek = await asyncio.to_thread(self.workspace.load_manifest, job_id)
+            if manifest_peek is not None and manifest_peek.bilingual_reflow_dirty:
+                async with self._get_job_lock(job_id):
+                    job, manifest, doc = await asyncio.to_thread(self._load_job_context, job_id)
+                    if manifest.bilingual_reflow_dirty:
+                        out_dir = self.workspace.output_dir_for_job(job_id)
+                        src_name = Path(manifest.source_name or manifest.source_path).stem or job_id
+                        reflow_pdf = Path(
+                            manifest.bilingual_reflow_pdf_path
+                            or (out_dir / f"{src_name}_bilingual_reflow_{job.target_lang}.pdf")
+                        )
+                        reflow_rep = await asyncio.to_thread(
+                            render_bilingual_reflow_pdf,
+                            doc,
+                            reflow_pdf,
+                            options=ReflowPdfOptions(
+                                source_lang=doc.metadata.source_lang,
+                                target_lang=job.target_lang,
+                            ),
+                            font_engine=self.font_engine,
+                        )
+                        manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
+                        manifest.bilingual_reflow_dirty = False
+                        await asyncio.to_thread(self.workspace.save_manifest, manifest)
+        return await asyncio.to_thread(self.resolve_artifact_path, job_id, artifact_kind)
+
+    async def export_artifact_fresh(
+        self,
+        job_id: str,
+        artifact_kind: str,
+        *,
+        custom_filename: str | None = None,
+    ) -> Path:
+        """Ensure artifact is up to date (including lazy large-doc reflow PDF) and export."""
+        await self.ensure_artifact_fresh(job_id, artifact_kind)
+        return await asyncio.to_thread(
+            self.export_artifact,
+            job_id,
+            artifact_kind,
+            custom_filename=custom_filename,
+        )
+
     def resolve_artifact_path(self, job_id: str, artifact_kind: str) -> Path:
         """Resolve a named job artifact and verify it against `PathWhitelist`."""
         manifest = self.workspace.load_manifest(job_id)
@@ -2215,6 +2440,7 @@ class WorkbenchService:
             "original_pdf": manifest.original_pdf_path,
             "translated_pdf": manifest.translated_pdf_path,
             "bilingual_pdf": manifest.bilingual_pdf_path,
+            "bilingual_reflow_pdf": manifest.bilingual_reflow_pdf_path,
             "bilingual_html": manifest.bilingual_html_path,
             "translated_output": manifest.translated_output_path,
             "bilingual_output": manifest.bilingual_output_path,

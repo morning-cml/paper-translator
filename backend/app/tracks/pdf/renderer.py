@@ -18,7 +18,6 @@ Guards v1 regressions:
 from __future__ import annotations
 
 import contextlib
-import html
 import os
 import re
 import uuid
@@ -852,6 +851,7 @@ class _RenderTask:
 def _draw_placed_lines_on_page(
     page: pymupdf.Page,
     *,
+    shape: pymupdf.Shape,
     lines: list[_PlacedLine],
     alignment: Alignment,
     target_lang: str,
@@ -861,7 +861,7 @@ def _draw_placed_lines_on_page(
     formula_clips: dict[tuple[int, int], tuple[int, pymupdf.Rect]],
     warnings: list[str],
 ) -> tuple[int, list[tuple[BBox, _LayoutToken]]]:
-    """Draw rich inline lines onto `page` (rotation-aware) and return `(formulas, link_hits)`."""
+    """Draw rich inline lines onto batched `shape` (rotation-aware) and return hits."""
     rot = int(page.rotation)
     derot = page.derotation_matrix
     formulas_stamped = 0
@@ -884,12 +884,53 @@ def _draw_placed_lines_on_page(
             if space_toks and slack <= pl.avail_width * 0.25:
                 extra_per_gap = slack / len(space_toks)
 
+        # Coalesce contiguous runs sharing (alias, eff_fs, y_base, rgb) when no justify gap
+        batched_runs: list[list[Any]] = []  # [x, y, alias, fs, rgb, parts, end_x]
+
+        def _flush_batched_runs(runs_buf: list[list[Any]] = batched_runs) -> None:
+            for rx, ry, alias, fs, rgb, parts, _end_x in runs_buf:
+                pt = pymupdf.Point(rx, ry)
+                if rot != 0:
+                    pt = pt * derot
+                try:
+                    shape.insert_text(
+                        pt,
+                        "".join(parts),
+                        fontname=alias,
+                        fontsize=fs,
+                        color=rgb,
+                        rotate=rot,
+                    )
+                except Exception as exc:
+                    warnings.append(
+                        f"insert_text failed on page {page.number}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+            runs_buf.clear()
+
         for tok in pl.tokens:
             if tok.is_space:
+                if extra_per_gap == 0.0 and batched_runs:
+                    eff_fs = float(tok.style.font_size or 10.0)
+                    runs_sp = font_engine.itemize_and_shape(
+                        tok.text, font_size=eff_fs, target_lang=target_lang, style=tok.style
+                    )
+                    if (
+                        len(runs_sp) == 1
+                        and runs_sp[0].face.register_on_page(page, registered_fonts)
+                        == batched_runs[-1][2]
+                        and abs(batched_runs[-1][3] - eff_fs) < 1e-4
+                        and abs(batched_runs[-1][6] - x_cursor) < 0.05
+                    ):
+                        batched_runs[-1][5].append(runs_sp[0].text)
+                        x_cursor += runs_sp[0].width
+                        batched_runs[-1][6] = x_cursor
+                        continue
                 x_cursor += tok.width + extra_per_gap
                 continue
 
             if tok.is_formula:
+                _flush_batched_runs()
                 fh = max(tok.formula_height, 6.0)
                 fw = max(tok.width, 4.0)
                 fy0 = pl.baseline_y - fh * 0.80
@@ -929,7 +970,7 @@ def _draw_placed_lines_on_page(
                         pt = pymupdf.Point(rx, pl.baseline_y)
                         if rot != 0:
                             pt = pt * derot
-                        page.insert_text(
+                        shape.insert_text(
                             pt,
                             run.text,
                             fontname=fname,
@@ -956,24 +997,22 @@ def _draw_placed_lines_on_page(
 
             for run in runs:
                 fname = run.face.register_on_page(page, registered_fonts)
-                pt = pymupdf.Point(x_cursor, y_base)
-                if rot != 0:
-                    pt = pt * derot
-                try:
-                    page.insert_text(
-                        pt,
-                        run.text,
-                        fontname=fname,
-                        fontsize=eff_fs,
-                        color=rgb,
-                        rotate=rot,
+                if (
+                    batched_runs
+                    and batched_runs[-1][2] == fname
+                    and abs(batched_runs[-1][3] - eff_fs) < 1e-4
+                    and abs(batched_runs[-1][1] - y_base) < 1e-4
+                    and batched_runs[-1][4] == rgb
+                    and abs(batched_runs[-1][6] - x_cursor) < 0.05
+                ):
+                    batched_runs[-1][5].append(run.text)
+                    x_cursor += run.width
+                    batched_runs[-1][6] = x_cursor
+                else:
+                    batched_runs.append(
+                        [x_cursor, y_base, fname, eff_fs, rgb, [run.text], x_cursor + run.width]
                     )
-                except Exception as exc:
-                    warnings.append(
-                        f"insert_text failed on page {page.number} span {tok.span_id}: "
-                        f"{type(exc).__name__}: {exc}"
-                    )
-                x_cursor += run.width
+                    x_cursor += run.width
 
             # Underline / strikethrough decoration (rotation-aware)
             if tok.style.underline or tok.style.strikethrough:
@@ -983,7 +1022,8 @@ def _draw_placed_lines_on_page(
                 if rot != 0:
                     p1 = p1 * derot
                     p2 = p2 * derot
-                page.draw_line(p1, p2, color=rgb, width=max(0.45, eff_fs * 0.055))
+                shape.draw_line(p1, p2)
+                shape.finish(color=rgb, width=max(0.45, eff_fs * 0.055))
 
             # Record rendered bounding box of linked/cited tokens for precise hyperlink re-anchoring
             if tok.kind in {SpanKind.CITE_ANCHOR, SpanKind.LINK} and (
@@ -996,6 +1036,8 @@ def _draw_placed_lines_on_page(
                     y1=y_base + eff_fs * 0.22,
                 )
                 link_hits.append((lbox, tok))
+
+        _flush_batched_runs()
 
     return formulas_stamped, link_hits
 
@@ -1148,6 +1190,25 @@ def _render_pdf_pages_core(
                 )
             )
 
+    # Pre-index anchor bboxes per page ONCE in O(blocks) for 100+ page scalability
+    top_block_boxes_by_page: dict[int, list[tuple[str, BBox]]] = {}
+    for blk in doc_ir.blocks:
+        for anc in blk.anchors:
+            if anc.page_index is not None and anc.bbox is not None:
+                top_block_boxes_by_page.setdefault(anc.page_index, []).append(
+                    (blk.block_id, anc.bbox)
+                )
+
+    all_nontable_boxes_by_page: dict[int, list[tuple[str, BBox]]] = {}
+    for blk_k in doc_ir.iter_all_blocks():
+        if blk_k.block_type == BlockType.TABLE:
+            continue
+        for anc_k in blk_k.anchors:
+            if anc_k.page_index is not None and anc_k.bbox is not None:
+                all_nontable_boxes_by_page.setdefault(anc_k.page_index, []).append(
+                    (blk_k.block_id, anc_k.bbox)
+                )
+
     # 2. Compute safe vertical expansion allowance per task (strictly preventing overlap
     # even when tight PDF line bboxes overlap by 1-3pt across adjacent paragraphs!)
     for pno, ptasks in tasks_by_page.items():
@@ -1159,10 +1220,7 @@ def _render_pdf_pages_core(
         ]
         # Gather ALL blocks' anchor bboxes on this page tagged with owner block_id
         all_page_items: list[tuple[str | None, BBox]] = [(None, ob) for ob in obs_boxes]
-        for blk in doc_ir.blocks:
-            for anc in blk.anchors:
-                if anc.page_index == pno and anc.bbox is not None:
-                    all_page_items.append((blk.block_id, anc.bbox))
+        all_page_items.extend(top_block_boxes_by_page.get(pno, ()))
 
         for t in ptasks:
             if t.is_table_cell:
@@ -1368,13 +1426,11 @@ def _render_pdf_pages_core(
                 # boxes of tightly adjacent translated blocks NEVER graze and erase characters
                 # from preserved URLs/equations/headers (v1 lesson #3)!
                 rendered_bids = {t.block.block_id for t in ptasks}
-                kept_vis_boxes: list[BBox] = []
-                for blk_k in doc_ir.iter_all_blocks():
-                    if blk_k.block_id in rendered_bids or blk_k.block_type == BlockType.TABLE:
-                        continue
-                    for anc_k in blk_k.anchors:
-                        if anc_k.page_index == pno and anc_k.bbox is not None:
-                            kept_vis_boxes.append(anc_k.bbox)
+                kept_vis_boxes = [
+                    kbox
+                    for kbid, kbox in all_nontable_boxes_by_page.get(pno, ())
+                    if kbid not in rendered_bids
+                ]
 
                 # On native PDFs, use `fill=None` so original text is removed cleanly WITHOUT
                 # painting opaque white over booktabs horizontal rules, shaded table headers,
@@ -1428,8 +1484,10 @@ def _render_pdf_pages_core(
                     graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                 )
 
-                # Draw rich inline text + stamp clean formula XObjects
+                # Draw rich inline text using ONE batched Shape per page (eliminates O(N^2)
+                # PyMuPDF wrap_contents / ll_pdf_count_q_balance overhead on dense pages!)
                 registered_fonts: set[str] = set()
+                page_shape = page.new_shape()
                 new_link_hits: list[tuple[str, BBox, _LayoutToken]] = []
                 bound_source_link_boxes: list[BBox] = []
                 for t in ptasks:
@@ -1448,6 +1506,7 @@ def _render_pdf_pages_core(
 
                     f_cnt, hits = _draw_placed_lines_on_page(
                         page,
+                        shape=page_shape,
                         lines=t.placed_lines,
                         alignment=t.block.alignment,
                         target_lang=opts.target_lang,
@@ -1464,6 +1523,7 @@ def _render_pdf_pages_core(
                         cells_rendered += 1
                     else:
                         blocks_rendered += 1
+                page_shape.commit(overlay=True)
 
                 # Re-anchor hyperlinks on translated spans + preserve untouched links (#6)
                 # Remove old links inside redacted regions OR explicitly re-anchored by a task
@@ -2320,152 +2380,15 @@ def update_bilingual_pdf_pages(
 
 
 # ---------------------------------------------------------------------------
-# Reflowable Bilingual HTML Reading View
+# Reflowable Bilingual HTML Reading View (delegates to enhanced reflow module)
 # ---------------------------------------------------------------------------
-
-
-def _render_spans_html(spans: list[InlineSpan]) -> str:
-    parts: list[str] = []
-    for sp in spans:
-        txt = html.escape(sp.text or "")
-        if sp.kind == SpanKind.INLINE_MATH:
-            parts.append(f'<span class="inline-math">{txt}</span>')
-            continue
-        inner = txt
-        if sp.style.monospace:
-            inner = f"<code>{inner}</code>"
-        if sp.style.bold:
-            inner = f"<strong>{inner}</strong>"
-        if sp.style.italic:
-            inner = f"<em>{inner}</em>"
-        if sp.style.superscript:
-            inner = f"<sup>{inner}</sup>"
-        if sp.style.subscript:
-            inner = f"<sub>{inner}</sub>"
-        if sp.href:
-            href_esc = html.escape(sp.href, quote=True)
-            inner = f'<a href="{href_esc}" target="_blank" rel="noopener">{inner}</a>'
-        elif sp.kind == SpanKind.CITE_ANCHOR:
-            inner = f'<span class="cite">{inner}</span>'
-        parts.append(inner)
-    return "".join(parts)
 
 
 def render_bilingual_html(
     doc_ir: DocumentIR,
     output_html_path: str | Path,
 ) -> Path:
-    """Render a clean reflowable side-by-side bilingual HTML5 reading view atomically."""
-    title_esc = html.escape(doc_ir.metadata.title or doc_ir.doc_id)
-    body_chunks: list[str] = []
+    """Render enhanced reflowable bilingual HTML5 reading view atomically."""
+    from .reflow import render_bilingual_html as _render_enhanced_bilingual_html
 
-    for blk in doc_ir.blocks:
-        if blk.block_type == BlockType.HEADER_FOOTER:
-            continue
-        if blk.block_type == BlockType.TABLE and blk.table is not None:
-            # Render reconstructed TableGrid as bilingual HTML table
-            grid = blk.table
-            rows_map: dict[int, list[Any]] = {}
-            for cell in grid.cells:
-                rows_map.setdefault(cell.row, []).append(cell)
-            tbl_cls = "bilingual-table three-line" if grid.is_three_line else "bilingual-table"
-            tbl_parts = [f'<table class="{tbl_cls}">']
-            for r_idx in range(grid.num_rows):
-                tbl_parts.append("<tr>")
-                for cell in sorted(rows_map.get(r_idx, []), key=lambda c: c.col):
-                    tag = "th" if cell.is_header else "td"
-                    attrs = ""
-                    if cell.row_span > 1:
-                        attrs += f' rowspan="{cell.row_span}"'
-                    if cell.col_span > 1:
-                        attrs += f' colspan="{cell.col_span}"'
-                    cell_html_parts: list[str] = []
-                    for cb in cell.blocks:
-                        src_h = _render_spans_html(cb.spans)
-                        if cb.translated_spans:
-                            tr_h = _render_spans_html(cb.translated_spans)
-                            cell_html_parts.append(
-                                f'<div class="cell-tr">{tr_h}</div>'
-                                f'<div class="cell-src">{src_h}</div>'
-                            )
-                        else:
-                            cell_html_parts.append(f"<div>{src_h}</div>")
-                    tbl_parts.append(f"<{tag}{attrs}>{''.join(cell_html_parts)}</{tag}>")
-                tbl_parts.append("</tr>")
-            tbl_parts.append("</table>")
-            body_chunks.append("\n".join(tbl_parts))
-            continue
-
-        src_html = _render_spans_html(blk.spans)
-        tr_html = (
-            _render_spans_html(blk.translated_spans) if blk.translated_spans is not None else ""
-        )
-
-        if blk.block_type == BlockType.TITLE:
-            body_chunks.append(
-                f'<section class="pair title-pair">'
-                f'<h1 class="src">{src_html}</h1>'
-                f'<h1 class="tr">{tr_html or src_html}</h1>'
-                f"</section>"
-            )
-        elif blk.block_type == BlockType.HEADING:
-            lvl = min(6, max(2, (blk.heading_level or 1) + 1))
-            body_chunks.append(
-                f'<section class="pair heading-pair">'
-                f'<h{lvl} class="src">{src_html}</h{lvl}>'
-                f'<h{lvl} class="tr">{tr_html or src_html}</h{lvl}>'
-                f"</section>"
-            )
-        else:
-            cls = f"pair block-{blk.block_type.value}"
-            body_chunks.append(
-                f'<section class="{cls}">'
-                f'<div class="src">{src_html}</div>'
-                f'<div class="tr">{tr_html or src_html}</div>'
-                f"</section>"
-            )
-
-    doc_html = f"""<!DOCTYPE html>
-<html lang="{html.escape(doc_ir.metadata.target_lang)}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title_esc} — Bilingual View</title>
-<style>
-  body {{
-    font-family: "Noto Serif SC", "Songti SC", Georgia, serif;
-    margin: 2rem auto; max-width: 1180px; padding: 0 1.25rem;
-    line-height: 1.65; color: #1c1e21; background: #fcfcfd;
-  }}
-  .pair {{
-    display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem;
-    margin-bottom: 1rem; padding-bottom: 0.75rem; border-bottom: 1px solid #eceef2;
-  }}
-  .src {{ color: #475467; }}
-  .tr {{ color: #101828; }}
-  .title-pair h1 {{ font-size: 1.45rem; margin: 0.25rem 0; }}
-  .heading-pair h2, .heading-pair h3 {{ margin: 0.4rem 0; }}
-  .inline-math {{
-    font-family: "Cambria Math", "Times New Roman", serif;
-    background: #f2f4f7; padding: 0 0.2rem; border-radius: 3px;
-  }}
-  .cite {{ color: #1d4ed8; }}
-  .bilingual-table {{
-    width: 100%; border-collapse: collapse; margin: 1.25rem 0; font-size: 0.92rem;
-  }}
-  .bilingual-table th, .bilingual-table td {{
-    padding: 0.45rem 0.6rem; text-align: left; vertical-align: top;
-    border-bottom: 1px solid #e4e7ec;
-  }}
-  .bilingual-table.three-line {{ border-top: 2px solid #101828; border-bottom: 2px solid #101828; }}
-  .bilingual-table.three-line th {{ border-bottom: 1.5px solid #101828; }}
-  .cell-src {{ color: #667085; font-size: 0.85em; margin-top: 0.15rem; }}
-  @media (max-width: 780px) {{ .pair {{ grid-template-columns: 1fr; }} }}
-</style>
-</head>
-<body>
-{chr(10).join(body_chunks)}
-</body>
-</html>
-"""
-    return atomic_write_bytes(output_html_path, doc_html.encode("utf-8"))
+    return _render_enhanced_bilingual_html(doc_ir, output_html_path)

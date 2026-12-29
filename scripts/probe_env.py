@@ -136,6 +136,8 @@ def _check_packages() -> dict[str, dict[str, Any]]:
         ("app.brain", "app.brain"),
         ("app.tracks.latex", "app.tracks.latex"),
         ("app.tracks.pdf", "app.tracks.pdf"),
+        ("app.tracks.pdf.vlm", "app.tracks.pdf.vlm"),
+        ("app.tracks.pdf.reflow", "app.tracks.pdf.reflow"),
         ("app.tracks.formats", "app.tracks.formats"),
         ("app.main", "app.main"),
         ("app.services", "app.services"),
@@ -171,6 +173,8 @@ def _check_packages() -> dict[str, dict[str, Any]]:
                 version = getattr(mod, "TRACK_A_VERSION", "ok")
             elif version is None and mod_name == "app.tracks.pdf":
                 version = getattr(mod, "TRACK_B_VERSION", "ok")
+            elif version is None and mod_name in {"app.tracks.pdf.vlm", "app.tracks.pdf.reflow"}:
+                version = "ok"
             elif version is None and mod_name == "app.tracks.formats":
                 version = getattr(mod, "TRACK_C_VERSION", "ok")
             elif version is None and mod_name == "app.main":
@@ -325,11 +329,23 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
         "app.main",
         "app.services",
     )
+    m5_pkgs = (
+        "app.tracks.pdf.vlm",
+        "app.tracks.pdf.reflow",
+    )
+    m5_files = {
+        "stress_100p": (_REPO_ROOT / "eval" / "stress_100p.py").is_file(),
+        "diagnose_py": (_REPO_ROOT / "scripts" / "diagnose.py").is_file(),
+        "diagnose_ps1": (_REPO_ROOT / "scripts" / "run_diagnose.ps1").is_file(),
+        "package_local_ps1": (_REPO_ROOT / "scripts" / "package_local.ps1").is_file(),
+        "readme_md": (_REPO_ROOT / "README.md").is_file(),
+    }
     m0_pkgs_ok = all(packages[k]["installed"] for k in m0_pkgs)
     m1_pkgs_ok = all(packages[k]["installed"] for k in m1_pkgs)
     m2_pkgs_ok = all(packages[k]["installed"] for k in m2_pkgs)
     m3_pkgs_ok = all(packages[k]["installed"] for k in m3_pkgs)
     m4_pkgs_ok = all(packages[k]["installed"] for k in m4_pkgs)
+    m5_pkgs_ok = all(packages[k]["installed"] for k in m5_pkgs)
     tex_ok = toolchains["latexmk"]["present"] and (
         toolchains["xelatex"]["present"] or toolchains["lualatex"]["present"]
     )
@@ -344,6 +360,7 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
         and frontend_info["dist_exists"]
         and frontend_info["launcher_exists"]
     )
+    m5_ready = m4_ready and m5_pkgs_ok and all(m5_files.values())
 
     return {
         "m0_ready": m0_ready,
@@ -351,6 +368,7 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
         "m2_ready": m2_ready,
         "m3_ready": m3_ready,
         "m4_ready": m4_ready,
+        "m5_ready": m5_ready,
         "python": py_info,
         "sqlite": sqlite_info,
         "packages": packages,
@@ -358,6 +376,7 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
         "gpu": gpu,
         "webview2": webview2,
         "frontend": frontend_info,
+        "m5_assets": m5_files,
         "old_repo_readonly": old_assets,
     }
 
@@ -376,6 +395,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
         f"Overall M2    : {'[OK] READY' if report.get('m2_ready') else '[FAIL] NOT READY'}",
         f"Overall M3    : {'[OK] READY' if report.get('m3_ready') else '[FAIL] NOT READY'}",
         f"Overall M4    : {'[OK] READY' if report.get('m4_ready') else '[FAIL] NOT READY'}",
+        f"Overall M5    : {'[OK] READY' if report.get('m5_ready') else '[FAIL] NOT READY'}",
         f"Python        : {py_tag} {py['version']} ({py['executable']})",
         (
             f"  Isolation   : in_expected_env={py['in_expected_env']}, "
@@ -384,7 +404,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
         ),
         f"SQLite        : {sq_tag} version={sq['sqlite_version']}, fts5={sq['fts5_enabled']}",
         "",
-        "Python Packages (M0 + M1 + M2 + M3 + M4):",
+        "Python Packages (M0 + M1 + M2 + M3 + M4 + M5):",
     ]
     for name, info in report["packages"].items():
         tag = "[OK]" if info["installed"] else "[FAIL]"
@@ -453,6 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         and report.get("m2_ready", False)
         and report.get("m3_ready", False)
         and report.get("m4_ready", False)
+        and report.get("m5_ready", False)
     ):
         return 1
     return 0

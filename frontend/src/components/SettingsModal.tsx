@@ -7,7 +7,9 @@ interface SettingsModalProps {
   config: AppConfigState | null;
   providers: Record<string, ProviderPreset>;
   onClose: () => void;
-  onSave: (updates: Partial<AppConfigState> & { clear_api_key?: boolean }) => Promise<void>;
+  onSave: (
+    updates: Partial<AppConfigState> & { clear_api_key?: boolean; clear_vlm_api_key?: boolean }
+  ) => Promise<void>;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -30,6 +32,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [autoGlossary, setAutoGlossary] = useState(true);
   const [pauseReview, setPauseReview] = useState(false);
   const [enableCritic, setEnableCritic] = useState(false);
+  const [enableVlm, setEnableVlm] = useState(false);
+  const [vlmProvider, setVlmProvider] = useState("");
+  const [vlmModel, setVlmModel] = useState("");
+  const [vlmBaseUrl, setVlmBaseUrl] = useState("");
+  const [vlmApiKeyInput, setVlmApiKeyInput] = useState("");
+  const [clearVlmKey, setClearVlmKey] = useState(false);
+  const [vlmDpi, setVlmDpi] = useState(220);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -47,6 +56,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAutoGlossary(config.auto_glossary);
     setPauseReview(config.pause_for_glossary_review);
     setEnableCritic(config.enable_critic);
+    setEnableVlm(Boolean(config.enable_vlm));
+    setVlmProvider(config.vlm_provider || "");
+    setVlmModel(config.vlm_model || "");
+    setVlmBaseUrl(config.vlm_base_url || "");
+    setVlmApiKeyInput("");
+    setClearVlmKey(false);
+    setVlmDpi(config.vlm_dpi || 220);
   }, [open, config]);
 
   if (!open || !config) return null;
@@ -79,6 +95,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         auto_glossary: autoGlossary,
         pause_for_glossary_review: pauseReview,
         enable_critic: enableCritic,
+        enable_vlm: enableVlm,
+        vlm_provider: vlmProvider.trim(),
+        vlm_model: vlmModel.trim(),
+        vlm_base_url: vlmBaseUrl.trim(),
+        ...(vlmApiKeyInput.trim() ? { vlm_api_key: vlmApiKeyInput.trim() } : {}),
+        ...(clearVlmKey ? { clear_vlm_api_key: true } : {}),
+        vlm_dpi: vlmDpi,
       });
       onClose();
     } finally {
@@ -247,6 +270,132 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onChange={(e) => setEnableCritic(e.target.checked)}
                 />
                 默认开启二遍 Critic
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={enableVlm}
+                  onChange={(e) => setEnableVlm(e.target.checked)}
+                />
+                默认开启 VLM 疑难区增强
+              </label>
+            </div>
+
+            <div
+              style={{
+                marginTop: 12,
+                paddingTop: 10,
+                borderTop: "1px solid var(--border)",
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr",
+                gap: 10,
+              }}
+            >
+              <div style={{ gridColumn: "1 / -1", fontWeight: 600, fontSize: 12.5 }}>
+                VLM 视觉增强通道（可选 · 复杂表格 / 扫描公式 / 图内文字）
+              </div>
+              <label>
+                <div className="inspector-label">VLM 服务商（留空沿用主服务商）</div>
+                <select
+                  className="field-select"
+                  value={vlmProvider}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setVlmProvider(next);
+                    if (next && providers[next]) {
+                      setVlmBaseUrl(providers[next].base_url);
+                      setVlmModel("");
+                    } else if (!next) {
+                      setVlmBaseUrl("");
+                      setVlmModel("");
+                    }
+                  }}
+                >
+                  <option value="">沿用主服务商 ({provider})</option>
+                  {Object.keys(providers).map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                <div className="inspector-label">VLM 视觉模型（留空沿用主模型）</div>
+                <input
+                  className="field-input"
+                  placeholder="例如 gpt-4o / qwen-vl-max"
+                  value={vlmModel}
+                  onChange={(e) => setVlmModel(e.target.value)}
+                />
+              </label>
+
+              <label>
+                <div className="inspector-label">VLM Base URL（可选独立端点）</div>
+                <input
+                  className="field-input"
+                  placeholder="留空则跟随 VLM/主服务商默认地址"
+                  value={vlmBaseUrl}
+                  onChange={(e) => setVlmBaseUrl(e.target.value)}
+                />
+              </label>
+
+              <label>
+                <div className="inspector-label">裁剪 DPI (120–400)</div>
+                <input
+                  className="field-input"
+                  type="number"
+                  min="120"
+                  max="400"
+                  step="10"
+                  value={vlmDpi}
+                  onChange={(e) => setVlmDpi(Number(e.target.value))}
+                />
+              </label>
+
+              <label style={{ gridColumn: "1 / -1" }}>
+                <div className="inspector-label">
+                  <span>VLM API Key（独立端点需单独填写，绝不跨厂商透传）</span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <span
+                      style={{
+                        color:
+                          config.vlm_api_key_set && !clearVlmKey
+                            ? "var(--emerald)"
+                            : "var(--text-muted)",
+                      }}
+                    >
+                      {clearVlmKey
+                        ? "将在保存时清除已存密钥"
+                        : config.vlm_api_key_set
+                          ? `已单独配置 (${config.vlm_api_key_masked})`
+                          : "未单独配置（同端点时复用主密钥）"}
+                    </span>
+                    {config.vlm_api_key_set && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: "1px 6px", fontSize: 11 }}
+                        onClick={() => {
+                          setClearVlmKey((c) => !c);
+                          setVlmApiKeyInput("");
+                        }}
+                      >
+                        {clearVlmKey ? "取消清除" : "清除密钥"}
+                      </button>
+                    )}
+                  </span>
+                </div>
+                <input
+                  className="field-input"
+                  type="password"
+                  placeholder="留空则保持不变"
+                  value={vlmApiKeyInput}
+                  onChange={(e) => {
+                    setVlmApiKeyInput(e.target.value);
+                    if (e.target.value.trim()) setClearVlmKey(false);
+                  }}
+                />
               </label>
             </div>
           </div>

@@ -16,7 +16,9 @@ V1 regression guards:
 from __future__ import annotations
 
 import asyncio
+import base64
 import email.utils
+import json
 import math
 import re
 import time
@@ -142,6 +144,74 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 2) // 3)
 
 
+def estimate_messages_tokens(messages: Sequence[dict[str, Any]]) -> int:
+    """Estimate prompt tokens across text and multimodal `image_url` message lists.
+
+    Avoids wildly inflating estimates from base64 image payloads by applying standard
+    vision tile token approximations instead of counting base64 characters.
+    """
+    total = 0
+    for msg in messages:
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            total += estimate_tokens(content)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    total += estimate_tokens(str(part.get("text") or ""))
+                elif ptype == "image_url":
+                    img = part.get("image_url")
+                    detail = (
+                        str(img.get("detail") or "high").lower()
+                        if isinstance(img, dict)
+                        else "high"
+                    )
+                    if detail == "low":
+                        total += 85
+                    elif detail == "high":
+                        total += 765
+                    else:
+                        total += 512
+        else:
+            total += estimate_tokens(str(content))
+    return max(1, total) if messages else 0
+
+
+def build_vision_messages(
+    *,
+    prompt: str,
+    image_png_bytes: bytes,
+    system_prompt: str = "",
+    image_detail: str = "high",
+) -> list[dict[str, Any]]:
+    """Build OpenAI-compatible multimodal chat payload with base64 PNG `image_url` data URI."""
+    if not image_png_bytes:
+        raise ValueError("image_png_bytes must not be empty.")
+    b64 = base64.b64encode(image_png_bytes).decode("ascii")
+    messages: list[dict[str, Any]] = []
+    if system_prompt and system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/png;base64,{b64}",
+                        "detail": image_detail,
+                    },
+                },
+            ],
+        }
+    )
+    return messages
+
+
 def _extract_choice_content(resp: httpx.Response) -> tuple[str, str | None, dict[str, Any]]:
     """Strictly parse OpenAI-compatible 200 JSON body or raise explicit `LLMResponseError`."""
     raw_text = resp.text
@@ -209,7 +279,7 @@ class AsyncLLMClient(ABC):
     @abstractmethod
     async def chat(
         self,
-        messages: Sequence[dict[str, str]],
+        messages: Sequence[dict[str, Any]],
         *,
         model: str | None = None,
         temperature: float | None = None,
@@ -219,6 +289,37 @@ class AsyncLLMClient(ABC):
         doc_id: str = "",
     ) -> LLMResponse:
         """Execute a single chat completion call."""
+
+    async def chat_vision(
+        self,
+        *,
+        prompt: str,
+        image_png_bytes: bytes,
+        system_prompt: str = "",
+        model: str | None = None,
+        temperature: float | None = None,
+        thinking: bool | None = None,
+        image_detail: str = "high",
+        stage: str = "vlm",
+        job_id: str = "",
+        doc_id: str = "",
+    ) -> LLMResponse:
+        """Execute an OpenAI-compatible multimodal vision chat completion call."""
+        messages = build_vision_messages(
+            prompt=prompt,
+            image_png_bytes=image_png_bytes,
+            system_prompt=system_prompt,
+            image_detail=image_detail,
+        )
+        return await self.chat(
+            messages,
+            model=model,
+            temperature=temperature,
+            thinking=thinking,
+            stage=stage,
+            job_id=job_id,
+            doc_id=doc_id,
+        )
 
     async def aclose(self) -> None:
         """Release underlying HTTP resources."""
@@ -361,7 +462,7 @@ class OpenAICompatibleLLMClient(AsyncLLMClient):
 
     async def chat(
         self,
-        messages: Sequence[dict[str, str]],
+        messages: Sequence[dict[str, Any]],
         *,
         model: str | None = None,
         temperature: float | None = None,
@@ -432,9 +533,7 @@ class OpenAICompatibleLLMClient(AsyncLLMClient):
                 estimated = False
                 if not isinstance(prompt_toks, int) or not isinstance(comp_toks, int):
                     estimated = True
-                    prompt_toks = estimate_tokens(
-                        "\n".join(str(m.get("content", "")) for m in messages)
-                    )
+                    prompt_toks = estimate_messages_tokens(messages)
                     comp_toks = estimate_tokens(content)
                     total_toks = prompt_toks + comp_toks
                 elif not isinstance(total_toks, int):
@@ -564,7 +663,8 @@ class MockLLMClient(AsyncLLMClient):
         target_lang: str = "zh",
         delay_seconds: float = 0.0,
         ledger: TokenLedgerStore | None = None,
-        handler: Callable[[Sequence[dict[str, str]], str], str | Awaitable[str]] | None = None,
+        handler: Callable[[Sequence[dict[str, Any]], str], str | Awaitable[str]] | None = None,
+        vision_handler: Callable[[str, bytes, str], str | Awaitable[str]] | None = None,
     ) -> None:
         self.provider = "mock"
         self.base_url = base_url
@@ -573,10 +673,24 @@ class MockLLMClient(AsyncLLMClient):
         self.delay_seconds = delay_seconds
         self.ledger = ledger
         self.handler = handler
+        self.vision_handler = vision_handler
         self.calls: list[dict[str, Any]] = []
 
-    def _detect_target_from_messages(self, messages: Sequence[dict[str, str]]) -> str:
-        joined = "\n".join(m.get("content", "") for m in messages)
+    @staticmethod
+    def _extract_text_from_content(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                str(p.get("text") or "")
+                for p in content
+                if isinstance(p, dict) and p.get("type") == "text"
+            ]
+            return "\n".join(parts)
+        return str(content or "")
+
+    def _detect_target_from_messages(self, messages: Sequence[dict[str, Any]]) -> str:
+        joined = "\n".join(self._extract_text_from_content(m.get("content", "")) for m in messages)
         for marker, code in (
             ("日本語", "ja"),
             ("한국어", "ko"),
@@ -694,7 +808,7 @@ class MockLLMClient(AsyncLLMClient):
 
     async def chat(
         self,
-        messages: Sequence[dict[str, str]],
+        messages: Sequence[dict[str, Any]],
         *,
         model: str | None = None,
         temperature: float | None = None,
@@ -721,7 +835,11 @@ class MockLLMClient(AsyncLLMClient):
             result = self.handler(messages, stage)
             content = await result if asyncio.iscoroutine(result) else str(result)
         else:
-            user_msg = messages[-1]["content"] if messages else ""
+            user_msg = (
+                self._extract_text_from_content(messages[-1].get("content", ""))
+                if messages
+                else ""
+            )
             tgt_lang = self._detect_target_from_messages(messages)
             glossary = {
                 m.group(1).strip().casefold(): m.group(2).strip()
@@ -763,7 +881,200 @@ class MockLLMClient(AsyncLLMClient):
                     seg = user_msg.split("\n\n")[-1].strip()
                     content = self._translate_tagged(seg, tgt_lang, glossary)
 
-        pt = estimate_tokens("\n".join(m.get("content", "") for m in messages))
+        pt = estimate_messages_tokens(messages)
+        ct = estimate_tokens(content)
+        resp = LLMResponse(
+            content=content,
+            model=eff_model,
+            endpoint=self.base_url,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            total_tokens=pt + ct,
+            usage_estimated=False,
+            latency_ms=1.0,
+            finish_reason="stop",
+        )
+        if self.ledger is not None:
+            self.ledger.record(
+                stage=stage,
+                model=resp.model,
+                prompt_tokens=resp.prompt_tokens,
+                completion_tokens=resp.completion_tokens,
+                total_tokens=resp.total_tokens,
+                job_id=job_id,
+                doc_id=doc_id,
+                provider=self.provider,
+                endpoint=self.base_url,
+                latency_ms=resp.latency_ms,
+            )
+        return resp
+
+    def _default_mock_vision_response(self, prompt: str, tgt_lang: str) -> str:
+        low = prompt.lower()
+        if "table" in low and "cells" in low:
+            if tgt_lang == "zh":
+                payload = {
+                    "num_rows": 2,
+                    "num_cols": 2,
+                    "is_three_line": True,
+                    "cells": [
+                        {
+                            "row": 0,
+                            "col": 0,
+                            "is_header": True,
+                            "source": "Method",
+                            "translated": "方法",
+                        },
+                        {
+                            "row": 0,
+                            "col": 1,
+                            "is_header": True,
+                            "source": "Score",
+                            "translated": "得分",
+                        },
+                        {
+                            "row": 1,
+                            "col": 0,
+                            "is_header": False,
+                            "source": "Proposed Model",
+                            "translated": "所提模型",
+                        },
+                        {
+                            "row": 1,
+                            "col": 1,
+                            "is_header": False,
+                            "source": "94.2",
+                            "translated": "94.2",
+                        },
+                    ],
+                }
+            else:
+                payload = {
+                    "num_rows": 2,
+                    "num_cols": 2,
+                    "is_three_line": True,
+                    "cells": [
+                        {
+                            "row": 0,
+                            "col": 0,
+                            "is_header": True,
+                            "source": "Method",
+                            "translated": f"Method ({tgt_lang})",
+                        },
+                        {
+                            "row": 0,
+                            "col": 1,
+                            "is_header": True,
+                            "source": "Score",
+                            "translated": f"Score ({tgt_lang})",
+                        },
+                        {
+                            "row": 1,
+                            "col": 0,
+                            "is_header": False,
+                            "source": "Proposed Model",
+                            "translated": f"Proposed Model ({tgt_lang})",
+                        },
+                        {
+                            "row": 1,
+                            "col": 1,
+                            "is_header": False,
+                            "source": "94.2",
+                            "translated": "94.2",
+                        },
+                    ],
+                }
+            return json.dumps(payload, ensure_ascii=False)
+
+        if "equation" in low or "latex" in low:
+            desc = (
+                "交叉熵损失函数定义。"
+                if tgt_lang == "zh"
+                else f"Cross-entropy loss definition ({tgt_lang})."
+            )
+            return json.dumps(
+                {
+                    "latex": r"\mathcal{L}(\theta) = -\sum_{i=1}^{N} y_i \log p_\theta(x_i)",
+                    "description": desc,
+                },
+                ensure_ascii=False,
+            )
+
+        if tgt_lang == "zh":
+            fig_payload = {
+                "annotations": [
+                    {"source": "Input Encoder", "translated": "输入编码器", "role": "label"},
+                    {"source": "Attention Layer", "translated": "注意力层", "role": "label"},
+                ],
+                "summary": "模型整体架构示意图。",
+            }
+        else:
+            fig_payload = {
+                "annotations": [
+                    {
+                        "source": "Input Encoder",
+                        "translated": f"Input Encoder ({tgt_lang})",
+                        "role": "label",
+                    },
+                    {
+                        "source": "Attention Layer",
+                        "translated": f"Attention Layer ({tgt_lang})",
+                        "role": "label",
+                    },
+                ],
+                "summary": f"Overview diagram ({tgt_lang}).",
+            }
+        return json.dumps(fig_payload, ensure_ascii=False)
+
+    async def chat_vision(
+        self,
+        *,
+        prompt: str,
+        image_png_bytes: bytes,
+        system_prompt: str = "",
+        model: str | None = None,
+        temperature: float | None = None,
+        thinking: bool | None = None,
+        image_detail: str = "high",
+        stage: str = "vlm",
+        job_id: str = "",
+        doc_id: str = "",
+    ) -> LLMResponse:
+        if self.delay_seconds > 0:
+            await asyncio.sleep(self.delay_seconds)
+        if not image_png_bytes:
+            raise ValueError("image_png_bytes must not be empty.")
+
+        eff_model = (model or self.model).strip()
+        messages = build_vision_messages(
+            prompt=prompt,
+            image_png_bytes=image_png_bytes,
+            system_prompt=system_prompt,
+            image_detail=image_detail,
+        )
+        self.calls.append(
+            {
+                "stage": stage,
+                "model": eff_model,
+                "prompt": prompt,
+                "image_bytes_len": len(image_png_bytes),
+                "image_detail": image_detail,
+                "job_id": job_id,
+                "doc_id": doc_id,
+            }
+        )
+
+        if self.vision_handler is not None:
+            result = self.vision_handler(prompt, image_png_bytes, stage)
+            content = await result if asyncio.iscoroutine(result) else str(result)
+        elif self.handler is not None:
+            result = self.handler(messages, stage)
+            content = await result if asyncio.iscoroutine(result) else str(result)
+        else:
+            tgt_lang = self._detect_target_from_messages(messages)
+            content = self._default_mock_vision_response(prompt, tgt_lang)
+
+        pt = estimate_messages_tokens(messages)
         ct = estimate_tokens(content)
         resp = LLMResponse(
             content=content,

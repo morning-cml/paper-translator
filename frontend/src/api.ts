@@ -102,6 +102,7 @@ export interface SubmitOptions {
   domain: string;
   pause_for_glossary_review: boolean;
   enable_critic: boolean;
+  enable_vlm?: boolean;
   bilingual_layout: BilingualLayout;
 }
 
@@ -113,6 +114,9 @@ export async function uploadDocumentJob(file: File, opts: SubmitOptions): Promis
   form.append("domain", opts.domain);
   form.append("pause_for_glossary_review", String(opts.pause_for_glossary_review));
   form.append("enable_critic", String(opts.enable_critic));
+  if (opts.enable_vlm !== undefined) {
+    form.append("enable_vlm", String(opts.enable_vlm));
+  }
   form.append("bilingual_layout", opts.bilingual_layout);
 
   const res = await apiFetch<{ job: JobItem }>("/api/jobs/upload", {
@@ -401,7 +405,7 @@ export async function fetchConfig(): Promise<{
 }
 
 export async function saveConfig(
-  updates: Partial<AppConfigState> & { clear_api_key?: boolean }
+  updates: Partial<AppConfigState> & { clear_api_key?: boolean; clear_vlm_api_key?: boolean }
 ): Promise<AppConfigState> {
   const res = await apiFetch<{ config: AppConfigState }>("/api/config", {
     method: "PUT",

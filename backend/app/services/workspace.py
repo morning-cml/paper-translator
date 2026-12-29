@@ -33,6 +33,7 @@ class JobArtifactManifest(BaseModel):
     original_pdf_path: str | None = None
     translated_pdf_path: str | None = None
     bilingual_pdf_path: str | None = None
+    bilingual_reflow_pdf_path: str | None = None
     bilingual_html_path: str | None = None
     translated_output_path: str | None = None
     bilingual_output_path: str | None = None
@@ -44,14 +45,17 @@ class JobArtifactManifest(BaseModel):
     output_mode: str = "dual_pdf"
     enable_yolo: bool = True
     enable_ocr: bool = True
+    enable_vlm: bool = False
     enable_critic: bool = False
     pause_for_glossary_review: bool = False
 
     artifact_version: int = 1
+    bilingual_reflow_dirty: bool = False
     partial_render_count: int = 0
     last_rendered_pages: list[int] = Field(default_factory=list)
     failed_block_ids: list[str] = Field(default_factory=list)
     qa_summary: dict[str, Any] = Field(default_factory=dict)
+    vlm_report: dict[str, Any] | None = None
     warnings: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)

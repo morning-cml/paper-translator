@@ -133,6 +133,7 @@ async def submit_upload_job(
     output_mode: str = Form(default="dual_pdf"),
     enable_yolo: bool = Form(default=True),
     enable_ocr: bool = Form(default=True),
+    enable_vlm: bool | None = Form(default=None),
     main_tex: str | None = Form(default=None),
     title: str | None = Form(default=None),
     provider: str | None = Form(default=None),
@@ -156,6 +157,7 @@ async def submit_upload_job(
         output_mode=output_mode,
         enable_yolo=enable_yolo,
         enable_ocr=enable_ocr,
+        enable_vlm=enable_vlm,
         main_tex=main_tex or None,
         title=title or None,
         provider=provider or None,
@@ -214,6 +216,7 @@ async def submit_local_path_job(
         output_mode=body.output_mode,
         enable_yolo=body.enable_yolo,
         enable_ocr=body.enable_ocr,
+        enable_vlm=body.enable_vlm,
         main_tex=body.main_tex,
         title=body.title,
         provider=body.provider,
@@ -423,10 +426,11 @@ async def retranslate_job_block(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except Exception as exc:
-        eff_key = ""
+        eff_keys: list[str] = []
         with contextlib.suppress(Exception):
-            eff_key = wb.load_effective_config().api_key
-        safe_msg = redact_secrets(f"Retranslation failed: {type(exc).__name__}: {exc}", [eff_key])
+            eff_cfg = wb.load_effective_config()
+            eff_keys = [eff_cfg.api_key, eff_cfg.vlm_api_key]
+        safe_msg = redact_secrets(f"Retranslation failed: {type(exc).__name__}: {exc}", eff_keys)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=safe_msg,
@@ -497,7 +501,7 @@ async def serve_job_artifact(
     wb: WorkbenchService = Depends(get_workbench),
 ) -> FileResponse:
     try:
-        safe_path = await asyncio.to_thread(wb.resolve_artifact_path, job_id, artifact_kind)
+        safe_path = await wb.ensure_artifact_fresh(job_id, artifact_kind)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -538,8 +542,7 @@ async def export_job_artifact(
     wb: WorkbenchService = Depends(get_workbench),
 ) -> dict[str, Any]:
     try:
-        exported = await asyncio.to_thread(
-            wb.export_artifact,
+        exported = await wb.export_artifact_fresh(
             job_id,
             body.artifact_kind,
             custom_filename=body.filename,
@@ -574,9 +577,7 @@ async def reveal_job_artifact(
         if body.path:
             safe_path = wb.path_whitelist.require_artifact(body.path)
         elif body.artifact_kind:
-            safe_path = await asyncio.to_thread(
-                wb.resolve_artifact_path, job_id, body.artifact_kind
-            )
+            safe_path = await wb.ensure_artifact_fresh(job_id, body.artifact_kind)
             safe_path = wb.path_whitelist.require_artifact(safe_path)
         else:
             raise ValueError("Either artifact_kind or whitelisted path is required.")

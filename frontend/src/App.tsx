@@ -289,16 +289,22 @@ export const App: React.FC = () => {
     }
   }
 
-  async function handleExportActive(): Promise<void> {
+  async function handleExportActive(explicitKind?: string): Promise<void> {
     if (!activeJob) return;
     const kind =
-      viewerMode === "bilingual_pdf" && activeJob.artifacts?.bilingual_pdf?.available
-        ? "bilingual_pdf"
-        : activeJob.artifacts?.translated_pdf?.available
-          ? "translated_pdf"
-          : activeJob.artifacts?.translated_output?.available
-            ? "translated_output"
-            : "bilingual_html";
+      explicitKind ||
+      (viewerMode === "bilingual_reflow_pdf" &&
+      activeJob.artifacts?.bilingual_reflow_pdf?.available
+        ? "bilingual_reflow_pdf"
+        : viewerMode === "bilingual_pdf" && activeJob.artifacts?.bilingual_pdf?.available
+          ? "bilingual_pdf"
+          : viewerMode === "bilingual_stream" && activeJob.artifacts?.bilingual_html?.available
+            ? "bilingual_html"
+            : activeJob.artifacts?.translated_pdf?.available
+              ? "translated_pdf"
+              : activeJob.artifacts?.translated_output?.available
+                ? "translated_output"
+                : "bilingual_html");
     try {
       const res = await exportJobArtifact(activeJob.job_id, kind);
       showToast(`已导出到 data/exports/${res.filename}`);
@@ -309,11 +315,19 @@ export const App: React.FC = () => {
 
   async function handleRevealActive(): Promise<void> {
     if (!activeJob) return;
-    const kind = activeJob.artifacts?.translated_pdf?.available
-      ? "translated_pdf"
-      : activeJob.artifacts?.translated_output?.available
-        ? "translated_output"
-        : "bilingual_html";
+    const kind =
+      viewerMode === "bilingual_reflow_pdf" &&
+      activeJob.artifacts?.bilingual_reflow_pdf?.available
+        ? "bilingual_reflow_pdf"
+        : viewerMode === "bilingual_pdf" && activeJob.artifacts?.bilingual_pdf?.available
+          ? "bilingual_pdf"
+          : viewerMode === "bilingual_stream" && activeJob.artifacts?.bilingual_html?.available
+            ? "bilingual_html"
+            : activeJob.artifacts?.translated_pdf?.available
+              ? "translated_pdf"
+              : activeJob.artifacts?.translated_output?.available
+                ? "translated_output"
+                : "bilingual_html";
     try {
       await revealJobArtifact(activeJob.job_id, kind);
     } catch (err) {
@@ -391,6 +405,13 @@ export const App: React.FC = () => {
             >
               双语拼版 PDF
             </button>
+            <button
+              className={viewerMode === "bilingual_reflow_pdf" ? "active" : ""}
+              onClick={() => setViewerMode("bilingual_reflow_pdf")}
+              disabled={!activeJob?.artifacts?.bilingual_reflow_pdf?.available}
+            >
+              流式双语 PDF
+            </button>
           </div>
         </div>
 
@@ -416,6 +437,15 @@ export const App: React.FC = () => {
               >
                 <FolderOpen size={14} />
               </button>
+              {activeJob.artifacts?.bilingual_html?.available && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => void handleExportActive("bilingual_html")}
+                  title="导出可切换双语模式的独立 HTML5 阅读版"
+                >
+                  导出 HTML
+                </button>
+              )}
               <button className="btn btn-primary btn-sm" onClick={() => void handleExportActive()}>
                 <Download size={14} />
                 导出成品
@@ -434,6 +464,7 @@ export const App: React.FC = () => {
           defaultTargetLang={config?.target_lang || "zh"}
           defaultPauseGlossary={config?.pause_for_glossary_review ?? false}
           defaultEnableCritic={config?.enable_critic ?? false}
+          defaultEnableVlm={config?.enable_vlm ?? false}
           onSelectJob={(jid) => {
             setSelectedJobId(jid);
             setSelectedBlockId(null);

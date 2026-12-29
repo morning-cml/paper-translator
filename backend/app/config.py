@@ -90,6 +90,16 @@ _PROVIDER_BOUND_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+# Fields bound to a specific VLM provider (must not bleed across VLM provider switches)
+_VLM_PROVIDER_BOUND_FIELDS: frozenset[str] = frozenset(
+    {
+        "vlm_provider",
+        "vlm_api_key",
+        "vlm_base_url",
+        "vlm_model",
+    }
+)
+
 # Fields where empty strings must never clobber a non-empty lower-layer setting
 _NON_EMPTY_PROTECTED_FIELDS: frozenset[str] = frozenset(
     {
@@ -97,6 +107,10 @@ _NON_EMPTY_PROTECTED_FIELDS: frozenset[str] = frozenset(
         "api_key",
         "base_url",
         "model",
+        "vlm_provider",
+        "vlm_api_key",
+        "vlm_base_url",
+        "vlm_model",
         "source_lang",
         "target_lang",
         "domain",
@@ -156,6 +170,16 @@ class AppConfig(BaseModel):
     critic_model: str = ""
     critic_mode: str = "all"  # "all" | "flagged_only"
 
+    # Optional VLM hard-region enhancement channel (Track B: complex tables / equations / figures)
+    enable_vlm: bool = False
+    vlm_provider: str = ""
+    vlm_api_key: str = ""
+    vlm_base_url: str = ""
+    vlm_model: str = ""
+    vlm_dpi: int = Field(default=220, ge=120, le=400)
+    vlm_max_regions_per_doc: int = Field(default=24, ge=1, le=200)
+    vlm_timeout_seconds: float = Field(default=60.0, gt=0.0)
+
     use_tm_cache: bool = True
     refresh_tm_cache: bool = False
     tm_fuzzy_hint_threshold: float = Field(default=0.78, ge=0.0, le=1.0)
@@ -211,12 +235,80 @@ class AppConfig(BaseModel):
             raise ValueError(f"critic_mode must be 'all' or 'flagged_only', got {value!r}.")
         return cleaned
 
+    @field_validator("vlm_provider")
+    @classmethod
+    def _normalize_vlm_provider(cls, value: str) -> str:
+        return value.strip().lower()
+
+    @field_validator("vlm_base_url")
+    @classmethod
+    def _normalize_vlm_base_url(cls, value: str) -> str:
+        return value.strip().rstrip("/")
+
+    @field_validator("vlm_model")
+    @classmethod
+    def _normalize_vlm_model(cls, value: str) -> str:
+        return value.strip()
+
     def redacted_dict(self) -> dict[str, Any]:
         """Return config dictionary with secrets masked for safe logging/DB persistence."""
         data = self.model_dump()
         if data.get("api_key"):
             data["api_key"] = "***REDACTED***"
+        if data.get("vlm_api_key"):
+            data["vlm_api_key"] = "***REDACTED***"
         return data
+
+    def resolve_vlm_connection(self) -> dict[str, Any]:
+        """Resolve effective VLM endpoint/model/credentials without cross-provider key leakage.
+
+        Falls back to the main LLM config ONLY when targeting the same provider & endpoint.
+        When a separate `vlm_provider` or different `vlm_base_url` is configured, main
+        `api_key` is NEVER copied across providers.
+        """
+        eff_provider = self.vlm_provider or self.provider
+        same_provider = eff_provider == self.provider
+        spec = PROVIDER_DEFAULTS.get(eff_provider, PROVIDER_DEFAULTS["custom"])
+
+        if self.vlm_base_url:
+            eff_base_url = self.vlm_base_url
+        elif same_provider:
+            eff_base_url = self.base_url
+        else:
+            eff_base_url = spec["base_url"]
+
+        same_endpoint = same_provider and (
+            eff_base_url.rstrip("/").lower() == self.base_url.rstrip("/").lower()
+        )
+
+        if self.vlm_model:
+            eff_model = self.vlm_model
+        elif same_endpoint:
+            eff_model = self.model
+        else:
+            eff_model = spec["model"]
+
+        if self.vlm_api_key and self.vlm_api_key.strip():
+            eff_api_key = self.vlm_api_key.strip()
+        elif same_endpoint:
+            eff_api_key = self.api_key
+        else:
+            eff_api_key = ""
+
+        can_reuse_main_client = (
+            same_endpoint
+            and eff_api_key == self.api_key
+            and abs(float(self.vlm_timeout_seconds) - float(self.timeout_seconds)) < 1e-6
+        )
+
+        return {
+            "provider": eff_provider,
+            "base_url": eff_base_url,
+            "model": eff_model,
+            "api_key": eff_api_key,
+            "same_endpoint": same_endpoint,
+            "can_reuse_main_client": can_reuse_main_client,
+        }
 
     def generation_params(self) -> dict[str, Any]:
         """Return canonical generation parameters participating in TM cache keys."""
@@ -275,7 +367,28 @@ def _resolve_provider(
     return "deepseek"
 
 
-def _read_env_layer(env: Mapping[str, str], provider: str) -> dict[str, Any]:
+def _resolve_vlm_provider(
+    env: Mapping[str, str],
+    json_layer: Mapping[str, Any],
+    db_layer: Mapping[str, Any],
+    explicit_layer: Mapping[str, Any],
+) -> str:
+    for layer in (explicit_layer, db_layer, json_layer):
+        raw = layer.get("vlm_provider")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
+    env_prov = _first_non_empty_env(env, "PAPER_TRANSLATOR_VLM_PROVIDER")
+    if env_prov:
+        return env_prov.lower()
+    return ""
+
+
+def _read_env_layer(
+    env: Mapping[str, str],
+    provider: str,
+    *,
+    vlm_provider: str = "",
+) -> dict[str, Any]:
     spec = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["custom"])
     result: dict[str, Any] = {}
 
@@ -306,6 +419,34 @@ def _read_env_layer(env: Mapping[str, str], provider: str) -> dict[str, Any]:
     if model is not None:
         result["model"] = model
 
+    if vlm_prov_val := _first_non_empty_env(env, "PAPER_TRANSLATOR_VLM_PROVIDER"):
+        result["vlm_provider"] = vlm_prov_val.lower()
+
+    vlm_spec = PROVIDER_DEFAULTS.get(vlm_provider) if vlm_provider else None
+    vlm_api_key = _first_non_empty_env(
+        env,
+        "PAPER_TRANSLATOR_VLM_API_KEY",
+        vlm_spec["api_key_env"] if (vlm_spec and vlm_provider != provider) else "",
+    )
+    if vlm_api_key is not None:
+        result["vlm_api_key"] = vlm_api_key
+
+    vlm_base_url = _first_non_empty_env(
+        env,
+        "PAPER_TRANSLATOR_VLM_BASE_URL",
+        vlm_spec["base_url_env"] if (vlm_spec and vlm_provider != provider) else "",
+    )
+    if vlm_base_url is not None:
+        result["vlm_base_url"] = vlm_base_url
+
+    vlm_model = _first_non_empty_env(
+        env,
+        "PAPER_TRANSLATOR_VLM_MODEL",
+        vlm_spec["model_env"] if (vlm_spec and vlm_provider != provider) else "",
+    )
+    if vlm_model is not None:
+        result["vlm_model"] = vlm_model
+
     if db_path := _first_non_empty_env(env, "PAPER_TRANSLATOR_DB_PATH"):
         result["db_path"] = db_path
 
@@ -320,6 +461,7 @@ def _merge_persisted_layer(
     layer: Mapping[str, Any],
     *,
     resolved_provider: str | None = None,
+    resolved_vlm_provider: str | None = None,
 ) -> None:
     """Merge a DB or JSON layer into `target`, obeying rule #23.
 
@@ -340,10 +482,35 @@ def _merge_persisted_layer(
         and layer_provider is not None
         and layer_provider != resolved_provider
     )
+    layer_vlm_provider_raw = layer.get("vlm_provider")
+    layer_vlm_provider = (
+        layer_vlm_provider_raw.strip().lower()
+        if isinstance(layer_vlm_provider_raw, str) and layer_vlm_provider_raw.strip()
+        else None
+    )
+    eff_layer_vlm_provider = layer_vlm_provider or layer_provider
+    eff_resolved_vlm_provider = resolved_vlm_provider or resolved_provider
+    skip_vlm_provider_bound = (
+        bool(eff_resolved_vlm_provider)
+        and (
+            (
+                eff_layer_vlm_provider is not None
+                and eff_layer_vlm_provider != eff_resolved_vlm_provider
+            )
+            or (
+                bool(resolved_vlm_provider)
+                and layer_vlm_provider is None
+                and resolved_provider is not None
+                and resolved_vlm_provider != resolved_provider
+            )
+        )
+    )
     for key, val in layer.items():
         if key not in _CONFIG_FIELDS or val is None:
             continue
         if skip_provider_bound and key in _PROVIDER_BOUND_FIELDS:
+            continue
+        if skip_vlm_provider_bound and key in _VLM_PROVIDER_BOUND_FIELDS:
             continue
         if _is_blank_string(val):
             # Never let persisted "" overwrite a non-empty lower-layer value or required field
@@ -395,6 +562,7 @@ def load_config(
     db_layer = db.load_config_dict() if db is not None else {}
 
     provider = _resolve_provider(env_map, json_layer, db_layer, explicit_layer)
+    vlm_provider = _resolve_vlm_provider(env_map, json_layer, db_layer, explicit_layer)
     provider_spec = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["custom"])
 
     # 1. Start with provider-aware defaults for base_url / model
@@ -405,13 +573,23 @@ def load_config(
     }
 
     # 2. Environment layer (fills in non-empty env values)
-    merged.update(_read_env_layer(env_map, provider))
+    merged.update(_read_env_layer(env_map, provider, vlm_provider=vlm_provider))
 
     # 3. Persisted JSON layer (non-empty values beat env; empty strings never clobber env)
-    _merge_persisted_layer(merged, json_layer, resolved_provider=provider)
+    _merge_persisted_layer(
+        merged,
+        json_layer,
+        resolved_provider=provider,
+        resolved_vlm_provider=vlm_provider,
+    )
 
     # 4. Persisted DB layer (beats JSON & env; empty strings never clobber env)
-    _merge_persisted_layer(merged, db_layer, resolved_provider=provider)
+    _merge_persisted_layer(
+        merged,
+        db_layer,
+        resolved_provider=provider,
+        resolved_vlm_provider=vlm_provider,
+    )
 
     # 5. Explicit overrides (highest priority)
     _merge_explicit_layer(merged, explicit_layer, allow_empty_explicit=allow_empty_explicit)
@@ -430,6 +608,7 @@ def save_config_json(
     data.pop("refresh_tm_cache", None)
     if not include_api_key:
         data["api_key"] = ""
+        data["vlm_api_key"] = ""
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     return write_text_atomic(path, payload)
 
@@ -445,4 +624,5 @@ def save_config_db(
     data.pop("refresh_tm_cache", None)
     if not include_api_key:
         data["api_key"] = ""
+        data["vlm_api_key"] = ""
     db.save_config_dict(data)

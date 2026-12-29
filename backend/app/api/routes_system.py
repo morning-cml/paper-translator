@@ -27,6 +27,10 @@ def _serialize_redacted_config(wb: WorkbenchService) -> dict[str, Any]:
     raw["api_key"] = ""
     raw["api_key_set"] = has_key
     raw["api_key_masked"] = mask_api_key(cfg.api_key) if has_key else ""
+    has_vlm_key = bool(cfg.vlm_api_key and cfg.vlm_api_key.strip())
+    raw["vlm_api_key"] = ""
+    raw["vlm_api_key_set"] = has_vlm_key
+    raw["vlm_api_key_masked"] = mask_api_key(cfg.vlm_api_key) if has_vlm_key else ""
     return raw
 
 
@@ -92,9 +96,9 @@ async def update_config(
     Empty string `api_key=""` or placeholder `"***REDACTED***"` NEVER clobbers
     environment variables or previously saved keys.
     """
-    updates = body.model_dump(exclude_none=True, exclude={"clear_api_key"})
+    updates = body.model_dump(exclude_none=True, exclude={"clear_api_key", "clear_vlm_api_key"})
 
-    # Handle secret field carefully (#23)
+    # Handle secret fields carefully (#23)
     raw_api_key = updates.pop("api_key", None)
     if body.clear_api_key:
         # Remove persisted api_key from DB so env fallback still works cleanly
@@ -108,20 +112,40 @@ async def update_config(
         if cleaned and cleaned != "***REDACTED***":
             updates["api_key"] = cleaned
 
-    # Never let empty strings overwrite protected fields (#23)
+    raw_vlm_key = updates.pop("vlm_api_key", None)
+    if body.clear_vlm_api_key:
+        def _clear_db_vlm_key() -> None:
+            with wb.db.transaction() as conn:
+                conn.execute("DELETE FROM app_config WHERE key = 'vlm_api_key'")
+
+        await asyncio.to_thread(_clear_db_vlm_key)
+    elif isinstance(raw_vlm_key, str):
+        cleaned_vlm = raw_vlm_key.strip()
+        if cleaned_vlm and cleaned_vlm != "***REDACTED***":
+            updates["vlm_api_key"] = cleaned_vlm
+
+    # Allow explicitly clearing optional VLM overrides (`vlm_provider=""`, `vlm_base_url=""`,
+    # `vlm_model=""`) to fall back to the main provider while NEVER letting empty strings
+    # overwrite protected main credentials/env keys (#23).
+    clear_optional_vlm_keys: list[str] = []
     clean_updates: dict[str, Any] = {}
     for k, v in updates.items():
-        if isinstance(v, str) and not v.strip() and k in {
-            "provider",
-            "api_key",
-            "base_url",
-            "model",
-            "source_lang",
-            "target_lang",
-            "domain",
-            "style",
-        }:
-            continue
+        if isinstance(v, str) and not v.strip():
+            if k in {"vlm_provider", "vlm_base_url", "vlm_model"}:
+                clear_optional_vlm_keys.append(k)
+                continue
+            if k in {
+                "provider",
+                "api_key",
+                "vlm_api_key",
+                "base_url",
+                "model",
+                "source_lang",
+                "target_lang",
+                "domain",
+                "style",
+            }:
+                continue
         clean_updates[k] = v
 
     # When switching providers without specifying base_url/model, pick the new provider's defaults
@@ -135,20 +159,78 @@ async def update_config(
                 clean_updates["model"] = spec["model"]
 
     def _apply() -> dict[str, Any]:
-        # Prevent leaking an old provider's persisted DB API key across a provider switch (#23)
-        if "provider" in clean_updates and "api_key" not in clean_updates:
-            prev_db = wb.db.load_config_dict()
-            prev_prov = str(prev_db.get("provider") or "").strip().lower()
-            next_prov = str(clean_updates["provider"]).strip().lower()
-            if prev_prov and next_prov and prev_prov != next_prov and "api_key" in prev_db:
-                with wb.db.transaction() as conn:
-                    conn.execute("DELETE FROM app_config WHERE key = 'api_key'")
+        prev_cfg = wb.load_effective_config()
+        prev_db = wb.db.load_config_dict()
+        prev_main_prov = prev_cfg.provider.strip().lower()
+        prev_main_url = prev_cfg.base_url.strip().rstrip("/").lower()
+        prev_vlm_conn = prev_cfg.resolve_vlm_connection()
+        prev_vlm_eff_prov = str(prev_vlm_conn["provider"]).strip().lower()
+        prev_vlm_eff_url = str(prev_vlm_conn["base_url"]).strip().rstrip("/").lower()
+
+        next_main_prov = str(clean_updates.get("provider") or prev_main_prov).strip().lower()
+        next_main_url = (
+            str(clean_updates["base_url"]).strip().rstrip("/").lower()
+            if "base_url" in clean_updates
+            else prev_main_url
+        )
+
+        if "vlm_provider" in clear_optional_vlm_keys:
+            next_vlm_eff_prov = next_main_prov
+        elif "vlm_provider" in clean_updates:
+            next_vlm_eff_prov = str(clean_updates["vlm_provider"]).strip().lower()
+        else:
+            next_vlm_eff_prov = (prev_cfg.vlm_provider or next_main_prov).strip().lower()
+
+        keys_to_delete: set[str] = set(clear_optional_vlm_keys)
+
+        # Prevent leaking an old provider's or old host's persisted DB API key (#23)
+        if (
+            "api_key" not in clean_updates
+            and "api_key" in prev_db
+            and (
+                (next_main_prov != prev_main_prov)
+                or ("base_url" in clean_updates and next_main_url != prev_main_url)
+            )
+        ):
+            keys_to_delete.add("api_key")
+
+        # Prevent leaking VLM API keys or stale VLM base_url/model across provider or host switches
+        vlm_provider_changed = next_vlm_eff_prov != prev_vlm_eff_prov
+        if vlm_provider_changed:
+            if "vlm_api_key" not in clean_updates and "vlm_api_key" in prev_db:
+                keys_to_delete.add("vlm_api_key")
+            if "vlm_base_url" not in clean_updates:
+                keys_to_delete.add("vlm_base_url")
+            if "vlm_model" not in clean_updates:
+                keys_to_delete.add("vlm_model")
+
+        # Also clear persisted VLM API key if VLM endpoint URL changes to a different host/endpoint
+        if "vlm_api_key" not in clean_updates and "vlm_api_key" in prev_db:
+            if "vlm_base_url" in clean_updates:
+                next_vlm_url = str(clean_updates["vlm_base_url"]).strip().rstrip("/").lower()
+            elif "vlm_base_url" in keys_to_delete:
+                if next_vlm_eff_prov == next_main_prov:
+                    next_vlm_url = next_main_url
+                else:
+                    next_spec = PROVIDER_DEFAULTS.get(
+                        next_vlm_eff_prov, PROVIDER_DEFAULTS["custom"]
+                    )
+                    next_vlm_url = next_spec["base_url"].strip().rstrip("/").lower()
+            else:
+                next_vlm_url = prev_vlm_eff_url
+            if next_vlm_url != prev_vlm_eff_url:
+                keys_to_delete.add("vlm_api_key")
+
+        if keys_to_delete:
+            with wb.db.transaction() as conn:
+                for ck in sorted(keys_to_delete):
+                    conn.execute("DELETE FROM app_config WHERE key = ?", (ck,))
 
         # Persist only updated keys directly into `app_config` (plus validate full resolved config)
         resolved = wb.load_effective_config(clean_updates)
         if clean_updates:
             wb.db.save_config_dict(clean_updates)
-        else:
+        elif not keys_to_delete:
             save_config_db(resolved, wb.db, include_api_key=False)
         return _serialize_redacted_config(wb)
 
