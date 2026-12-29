@@ -123,6 +123,7 @@ class TokenLedgerStore:
         doc_id: str | None = None,
         stage: str | None = None,
         limit: int = 500,
+        newest_first: bool = False,
     ) -> list[TokenLedgerEntry]:
         clauses: list[str] = []
         params: list[object] = []
@@ -136,7 +137,8 @@ class TokenLedgerStore:
             clauses.append("stage = ?")
             params.append(stage)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM token_ledger {where} ORDER BY ledger_id ASC LIMIT ?"
+        direction = "DESC" if newest_first else "ASC"
+        sql = f"SELECT * FROM token_ledger {where} ORDER BY ledger_id {direction} LIMIT ?"
         params.append(limit)
         with self.db.read() as conn:
             rows = conn.execute(sql, params).fetchall()

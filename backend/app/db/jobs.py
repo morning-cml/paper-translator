@@ -160,6 +160,8 @@ class JobQueueStore:
         self,
         job_id: str,
         *,
+        doc_id: str | None = None,
+        source_lang: str | None = None,
         status: JobStatus | None = None,
         current_stage: JobStage | None = None,
         total_blocks: int | None = None,
@@ -171,6 +173,13 @@ class JobQueueStore:
         now = utc_now_iso()
         sets = ["updated_at = ?"]
         params: list[object] = [now]
+
+        if doc_id is not None and doc_id.strip():
+            sets.append("doc_id = ?")
+            params.append(doc_id.strip())
+        if source_lang is not None and source_lang.strip():
+            sets.append("source_lang = ?")
+            params.append(normalize_lang_code(source_lang, allow_auto=True))
 
         if status is not None:
             sets.append("status = ?")

@@ -23,6 +23,7 @@ import os
 import re
 import uuid
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -64,6 +65,7 @@ class PdfRenderReport(BaseModel):
 
     output_path: str
     pages_rendered: int = 0
+    rendered_page_indices: list[int] = Field(default_factory=list)
     blocks_rendered: int = 0
     table_cells_rendered: int = 0
     formulas_stamped: int = 0
@@ -1039,15 +1041,17 @@ def _clean_and_apply_toc(
     return len(cleaned)
 
 
-def render_translated_pdf(
+def _render_pdf_pages_core(
     doc_ir: DocumentIR,
     source_pdf_path: str | Path,
     output_pdf_path: str | Path,
     *,
+    existing_translated_pdf_path: str | Path | None = None,
+    only_pages: Sequence[int] | None = None,
     options: PdfRenderOptions | None = None,
     font_engine: FontFallbackEngine | None = None,
 ) -> PdfRenderReport:
-    """Render translated `DocumentIR` back onto `source_pdf_path` atomically with rich styles."""
+    """Core PDF renderer for full-document render and fast single-page partial writeback."""
     opts = options or PdfRenderOptions(target_lang=doc_ir.metadata.target_lang)
     engine = font_engine or get_default_font_engine()
     src_path = Path(source_pdf_path).resolve()
@@ -1056,7 +1060,20 @@ def render_translated_pdf(
     warnings: list[str] = []
     page_map = {p.page_index: p for p in doc_ir.pages}
 
-    # 1. Gather all translatable blocks (top-level + table cell blocks) with translations
+    # Determine whether partial single/multi-page re-render is possible
+    target_page_set: set[int] | None = None
+    existing_path: Path | None = None
+    if only_pages is not None and existing_translated_pdf_path is not None:
+        cand_existing = Path(existing_translated_pdf_path).resolve()
+        if cand_existing.is_file():
+            with pymupdf.open(str(src_path)) as _sdoc, pymupdf.open(str(cand_existing)) as _edoc:
+                if len(_sdoc) == len(_edoc):
+                    valid_pages = {int(p) for p in only_pages if 0 <= int(p) < len(_sdoc)}
+                    if valid_pages:
+                        target_page_set = valid_pages
+                        existing_path = cand_existing
+
+    # 1. Gather translatable blocks (filtered to target_page_set when doing partial writeback)
     tasks_by_page: dict[int, list[_RenderTask]] = {}
     formulas_by_page: dict[int, list[BBox]] = {}
     formula_key_lookup: dict[str, tuple[int, int]] = {}
@@ -1065,6 +1082,10 @@ def render_translated_pdf(
         if not blk.translatable or blk.translated_spans is None:
             continue
         if not blk.anchors:
+            continue
+        if target_page_set is not None and not any(
+            anc.page_index in target_page_set for anc in blk.anchors
+        ):
             continue
         # Only render blocks whose translated text is non-empty
         if not any(
@@ -1087,11 +1108,13 @@ def render_translated_pdf(
         for a_idx, anc in enumerate(blk.anchors):
             if anc.kind != AnchorKind.PDF_BBOX or anc.page_index is None or anc.bbox is None:
                 continue
+            pno = anc.page_index
+            if target_page_set is not None and pno not in target_page_set:
+                continue
             chunk_spans = span_chunks[a_idx] if a_idx < len(span_chunks) else []
             if not chunk_spans:
                 continue
 
-            pno = anc.page_index
             # Register inline formulas using their TRUE source page (critical for cross-page
             # merged blocks whose translated formula may land on the next page's anchor!)
             math_span_pages: dict[str, int] = blk.metadata.get("math_span_pages") or {}
@@ -1281,7 +1304,11 @@ def render_translated_pdf(
     formula_doc, formula_clips = _build_clean_formula_viewport_doc(src_path, formulas_by_page)
 
     # 5. Open output document, redact replaced regions, draw rich inline text, re-anchor links!
-    out_doc = pymupdf.open(str(src_path))
+    is_partial = target_page_set is not None and existing_path is not None
+    out_doc = pymupdf.open(str(existing_path if is_partial else src_path))
+    src_doc_for_replace: pymupdf.Document | None = (
+        pymupdf.open(str(src_path)) if is_partial else None
+    )
     blocks_rendered = 0
     cells_rendered = 0
     formulas_stamped = 0
@@ -1291,9 +1318,43 @@ def render_translated_pdf(
 
     try:
         total_pages = len(out_doc)
-        resolved_names = out_doc.resolve_names()
+        pages_to_render = (
+            sorted(target_page_set) if is_partial and target_page_set else list(range(total_pages))
+        )
 
-        for pno in range(total_pages):
+        # For partial page replacement, preserve cross-page LINK_GOTO targets pointing into
+        # replaced pages from untouched pages (#6) and preserve TOC bookmarks.
+        incoming_links_to_refresh: list[tuple[int, dict[str, Any]]] = []
+        saved_toc = (
+            out_doc.get_toc(simple=True)
+            if is_partial
+            else (doc_ir.metadata.extra.get("source_toc") or out_doc.get_toc(simple=True))
+        )
+        if is_partial and src_doc_for_replace is not None and target_page_set is not None:
+            for other_pno in range(total_pages):
+                if other_pno in target_page_set:
+                    continue
+                opage = out_doc[other_pno]
+                for lk in opage.get_links():
+                    if lk.get("kind") == pymupdf.LINK_GOTO and lk.get("page") in target_page_set:
+                        incoming_links_to_refresh.append((other_pno, dict(lk)))
+            # Replace ONLY the affected pages with clean copies from `source_pdf_path`
+            for pno in pages_to_render:
+                out_doc.insert_pdf(
+                    src_doc_for_replace,
+                    from_page=pno,
+                    to_page=pno,
+                    start_at=pno,
+                )
+                out_doc.delete_page(pno + 1)
+
+        resolved_names = (
+            src_doc_for_replace.resolve_names()
+            if src_doc_for_replace is not None
+            else out_doc.resolve_names()
+        )
+
+        for pno in pages_to_render:
             page = out_doc[pno]
             ptasks = tasks_by_page.get(pno, [])
             pnode = page_map.get(pno)
@@ -1561,9 +1622,36 @@ def render_translated_pdf(
             else:
                 links_preserved += len(existing_links)
 
+        # Restore cross-page incoming links targeting replaced pages during partial writeback (#6)
+        for other_pno, old_lk in incoming_links_to_refresh:
+            opage = out_doc[other_pno]
+            with contextlib.suppress(Exception):
+                opage.delete_link(old_lk)
+            try:
+                vis_from = clamp_visual_rect(old_lk["from"], opage)
+                new_lk: dict[str, Any] = {
+                    "kind": pymupdf.LINK_GOTO,
+                    "from": to_unrotated_rect(vis_from, opage),
+                    "page": int(old_lk["page"]),
+                }
+                if old_lk.get("to") is not None:
+                    t_pg = out_doc[int(old_lk["page"])]
+                    raw_to = old_lk["to"]
+                    tx = getattr(raw_to, "x", None)
+                    ty = getattr(raw_to, "y", None)
+                    if isinstance(tx, (int, float)) and isinstance(ty, (int, float)):
+                        t_pt = pymupdf.Point(float(tx), float(ty))
+                        if t_pg.rotation != 0:
+                            t_pt = t_pt * t_pg.derotation_matrix
+                        new_lk["to"] = t_pt
+                opage.insert_link(new_lk)
+            except Exception as exc:
+                warnings.append(
+                    f"restore incoming link on page {other_pno} failed: {type(exc).__name__}: {exc}"
+                )
+
         # Clean and write valid TOC bookmarks (filtering invalid source bookmarks, #6)
-        source_toc = doc_ir.metadata.extra.get("source_toc") or out_doc.get_toc(simple=True)
-        toc_written = _clean_and_apply_toc(out_doc, source_toc)
+        toc_written = _clean_and_apply_toc(out_doc, saved_toc)
 
         if opts.subset_fonts:
             try:
@@ -1571,15 +1659,22 @@ def render_translated_pdf(
             except Exception as exc:
                 warnings.append(f"subset_fonts warning: {type(exc).__name__}: {exc}")
 
-        actual_out = atomic_save_fitz_doc(out_doc, out_path)
+        # Serialize BEFORE closing handles so Windows never self-locks `out_path` during
+        # in-place `os.replace` on partial writeback (#33)!
+        raw_pdf_bytes = out_doc.tobytes(garbage=3, deflate=True)
     finally:
         out_doc.close()
+        if src_doc_for_replace is not None:
+            src_doc_for_replace.close()
         if formula_doc is not None:
             formula_doc.close()
 
+    actual_out = atomic_write_bytes(out_path, raw_pdf_bytes)
+
     return PdfRenderReport(
         output_path=str(actual_out),
-        pages_rendered=total_pages,
+        pages_rendered=len(pages_to_render),
+        rendered_page_indices=pages_to_render,
         blocks_rendered=blocks_rendered,
         table_cells_rendered=cells_rendered,
         formulas_stamped=formulas_stamped,
@@ -1587,6 +1682,52 @@ def render_translated_pdf(
         links_preserved=links_preserved,
         toc_entries_written=toc_written,
         warnings=warnings,
+    )
+
+
+def render_translated_pdf(
+    doc_ir: DocumentIR,
+    source_pdf_path: str | Path,
+    output_pdf_path: str | Path,
+    *,
+    options: PdfRenderOptions | None = None,
+    font_engine: FontFallbackEngine | None = None,
+) -> PdfRenderReport:
+    """Render translated `DocumentIR` back onto `source_pdf_path` atomically with rich styles."""
+    return _render_pdf_pages_core(
+        doc_ir,
+        source_pdf_path,
+        output_pdf_path,
+        options=options,
+        font_engine=font_engine,
+    )
+
+
+def rerender_pdf_pages(
+    doc_ir: DocumentIR,
+    source_pdf_path: str | Path,
+    existing_translated_pdf_path: str | Path,
+    page_indices: Sequence[int],
+    *,
+    output_pdf_path: str | Path | None = None,
+    options: PdfRenderOptions | None = None,
+    font_engine: FontFallbackEngine | None = None,
+) -> PdfRenderReport:
+    """Fast single/multi-page partial PDF writeback updating ONLY `page_indices` atomically.
+
+    Re-renders only the affected page(s) from `source_pdf_path`, splices them into
+    `existing_translated_pdf_path`, refreshes any cross-page GOTO links & TOC bookmarks,
+    and saves atomically without re-rendering untouched pages.
+    """
+    target_out = output_pdf_path if output_pdf_path is not None else existing_translated_pdf_path
+    return _render_pdf_pages_core(
+        doc_ir,
+        source_pdf_path,
+        target_out,
+        existing_translated_pdf_path=existing_translated_pdf_path,
+        only_pages=page_indices,
+        options=options,
+        font_engine=font_engine,
     )
 
 
@@ -1874,6 +2015,304 @@ def build_bilingual_pdf(
     return PdfRenderReport(
         output_path=str(actual_out),
         pages_rendered=total_out,
+        rendered_page_indices=list(range(total_out)),
+        links_preserved=links_written,
+        toc_entries_written=toc_written,
+        warnings=warnings,
+    )
+
+
+def update_bilingual_pdf_pages(
+    source_pdf_path: str | Path,
+    translated_pdf_path: str | Path,
+    existing_bilingual_pdf_path: str | Path,
+    page_indices: Sequence[int],
+    *,
+    output_pdf_path: str | Path | None = None,
+    layout: BilingualLayout = "side_by_side",
+    gap_pt: float = 8.0,
+) -> PdfRenderReport:
+    """Partially update only the affected page(s) of a bilingual comparison PDF atomically.
+
+    Falls back cleanly to full `build_bilingual_pdf` when the existing bilingual file is
+    missing or has mismatched page count.
+    """
+    target_out = output_pdf_path if output_pdf_path is not None else existing_bilingual_pdf_path
+    existing_path = Path(existing_bilingual_pdf_path).resolve()
+    if not existing_path.is_file():
+        return build_bilingual_pdf(
+            source_pdf_path, translated_pdf_path, target_out, layout=layout, gap_pt=gap_pt
+        )
+
+    src_doc = pymupdf.open(str(source_pdf_path))
+    tgt_doc = pymupdf.open(str(translated_pdf_path))
+    bi_doc = pymupdf.open(str(existing_path))
+    warnings: list[str] = []
+    need_full_rebuild = False
+    raw_bi_bytes: bytes | None = None
+    affected: list[int] = []
+    links_written = 0
+    toc_written = 0
+    try:
+        n_pages = min(len(src_doc), len(tgt_doc))
+        expected_bi_pages = n_pages * 2 if layout == "interleaved" else n_pages
+        affected = sorted({int(p) for p in page_indices if 0 <= int(p) < n_pages})
+        if len(bi_doc) != expected_bi_pages or not affected:
+            need_full_rebuild = True
+        else:
+            # Build a clean 2-pass refresh for affected pages while leaving untouched pages alone:
+            # composite ONLY the affected pages using fresh XObjects and remap outgoing/incoming
+            # GOTO links (preserving sub-page & target-pane `to` coordinates) + TOC bookmarks.
+            saved_toc = bi_doc.get_toc(simple=True)
+            affected_out_pages = {
+                (2 * p + 1) if layout == "interleaved" else p for p in affected
+            }
+            incoming_links: list[tuple[int, dict[str, Any]]] = []
+            for opno in range(len(bi_doc)):
+                if opno in affected_out_pages:
+                    continue
+                for lk in bi_doc[opno].get_links():
+                    if (
+                        lk.get("kind") == pymupdf.LINK_GOTO
+                        and lk.get("page") in affected_out_pages
+                    ):
+                        incoming_links.append((opno, dict(lk)))
+
+            src_names = src_doc.resolve_names()
+            tgt_names = tgt_doc.resolve_names()
+            total_out = len(bi_doc)
+
+            # Snapshot visual dimensions of ALL pages so outgoing GOTO `to` coordinates
+            # targeting any untouched page map accurately into that page's target pane
+            all_src_dims: list[tuple[float, float]] = [
+                (float(src_doc[i].rect.width), float(src_doc[i].rect.height))
+                for i in range(n_pages)
+            ]
+            all_tgt_dims: list[tuple[float, float]] = [
+                (float(tgt_doc[i].rect.width), float(tgt_doc[i].rect.height))
+                for i in range(n_pages)
+            ]
+
+            def _snap_single_links(
+                side_doc: pymupdf.Document,
+                side_names: dict[str, Any],
+                pno: int,
+            ) -> tuple[float, float, int, list[tuple[BBox, tuple[str, dict[str, Any]]]]]:
+                pg = side_doc[pno]
+                w, h, rot = float(pg.rect.width), float(pg.rect.height), int(pg.rotation)
+                vis_links: list[tuple[BBox, tuple[str, dict[str, Any]]]] = []
+                for lk in pg.get_links():
+                    raw_from = lk.get("from")
+                    if raw_from is None:
+                        continue
+                    norm = _resolve_link_for_compositor(
+                        lk, resolved_names=side_names, src_page_count=n_pages
+                    )
+                    if norm is None:
+                        continue
+                    if norm[0] == "goto" and norm[1].get("to") is not None:
+                        raw_to = norm[1]["to"]
+                        tp = norm[1]["page"]
+                        if norm[1].get("from_named"):
+                            vis_to = named_dest_to_visual_point(raw_to, side_doc[tp])
+                            norm = ("goto", {"page": tp, "to": vis_to})
+                        else:
+                            tx = getattr(raw_to, "x", None)
+                            ty = getattr(raw_to, "y", None)
+                            if isinstance(raw_to, (tuple, list)) and len(raw_to) >= 2:
+                                tx, ty = float(raw_to[0]), float(raw_to[1])
+                            vis_to = (
+                                (float(tx), float(ty))
+                                if isinstance(tx, (int, float)) and isinstance(ty, (int, float))
+                                else None
+                            )
+                            norm = ("goto", {"page": tp, "to": vis_to})
+                    vis_rect = clamp_visual_rect(raw_from, pg)
+                    if vis_rect.width > 0.5 and vis_rect.height > 0.5:
+                        vis_links.append((vis_rect, norm))
+                return (w, h, rot, vis_links)
+
+            # Snapshot geometry/links BEFORE normalizing rotation on affected pages
+            snaps_src = {p: _snap_single_links(src_doc, src_names, p) for p in affected}
+            snaps_tgt = {p: _snap_single_links(tgt_doc, tgt_names, p) for p in affected}
+            for p in affected:
+                if snaps_src[p][2] != 0:
+                    src_doc[p].set_rotation(0)
+                if snaps_tgt[p][2] != 0:
+                    tgt_doc[p].set_rotation(0)
+
+            def _target_pane_rect(
+                tp_orig: int, is_tgt_side: bool
+            ) -> tuple[pymupdf.Rect, float, float]:
+                t_sw, t_sh = all_src_dims[tp_orig]
+                t_tw, t_th = all_tgt_dims[tp_orig]
+                if layout == "side_by_side":
+                    if is_tgt_side:
+                        r = pymupdf.Rect(t_sw + gap_pt, 0.0, t_sw + gap_pt + t_tw, t_th)
+                        return r, t_tw, t_th
+                    return pymupdf.Rect(0.0, 0.0, t_sw, t_sh), t_sw, t_sh
+                if layout == "top_bottom":
+                    if is_tgt_side:
+                        r = pymupdf.Rect(0.0, t_sh + gap_pt, t_tw, t_sh + gap_pt + t_th)
+                        return r, t_tw, t_th
+                    return pymupdf.Rect(0.0, 0.0, t_sw, t_sh), t_sw, t_sh
+                if is_tgt_side:
+                    return pymupdf.Rect(0.0, 0.0, t_tw, t_th), t_tw, t_th
+                return pymupdf.Rect(0.0, 0.0, t_sw, t_sh), t_sw, t_sh
+
+            for p in affected:
+                sw, sh, srot, s_links = snaps_src[p]
+                tw, th, trot, t_links = snaps_tgt[p]
+                if layout == "side_by_side":
+                    out_w = sw + gap_pt + tw
+                    out_h = max(sh, th)
+                    bi_doc.new_page(pno=p, width=out_w, height=out_h)
+                    bi_doc.delete_page(p + 1)
+                    op = bi_doc[p]
+                    left_r = pymupdf.Rect(0.0, 0.0, sw, sh)
+                    right_r = pymupdf.Rect(sw + gap_pt, 0.0, sw + gap_pt + tw, th)
+                    op.show_pdf_page(left_r, src_doc, p, rotate=-srot)
+                    op.show_pdf_page(right_r, tgt_doc, p, rotate=-trot)
+                    div_x = sw + gap_pt * 0.5
+                    op.draw_line(
+                        pymupdf.Point(div_x, 0.0),
+                        pymupdf.Point(div_x, out_h),
+                        color=(0.82, 0.82, 0.82),
+                        width=0.5,
+                    )
+                    side_entries = [
+                        (s_links, left_r, sw, sh, False),
+                        (t_links, right_r, tw, th, True),
+                    ]
+                elif layout == "top_bottom":
+                    out_w = max(sw, tw)
+                    out_h = sh + gap_pt + th
+                    bi_doc.new_page(pno=p, width=out_w, height=out_h)
+                    bi_doc.delete_page(p + 1)
+                    op = bi_doc[p]
+                    top_r = pymupdf.Rect(0.0, 0.0, sw, sh)
+                    bot_r = pymupdf.Rect(0.0, sh + gap_pt, tw, sh + gap_pt + th)
+                    op.show_pdf_page(top_r, src_doc, p, rotate=-srot)
+                    op.show_pdf_page(bot_r, tgt_doc, p, rotate=-trot)
+                    div_y = sh + gap_pt * 0.5
+                    op.draw_line(
+                        pymupdf.Point(0.0, div_y),
+                        pymupdf.Point(out_w, div_y),
+                        color=(0.82, 0.82, 0.82),
+                        width=0.5,
+                    )
+                    side_entries = [
+                        (s_links, top_r, sw, sh, False),
+                        (t_links, bot_r, tw, th, True),
+                    ]
+                else:  # interleaved: update only translated slot (2*p + 1)
+                    out_idx = 2 * p + 1
+                    bi_doc.new_page(pno=out_idx, width=tw, height=th)
+                    bi_doc.delete_page(out_idx + 1)
+                    op = bi_doc[out_idx]
+                    tgt_r = pymupdf.Rect(0.0, 0.0, tw, th)
+                    op.show_pdf_page(tgt_r, tgt_doc, p, rotate=-trot)
+                    side_entries = [(t_links, tgt_r, tw, th, True)]
+
+                for vis_links, pane_r, orig_w, orig_h, is_tgt_side in side_entries:
+                    sx = pane_r.width / max(orig_w, 1.0)
+                    sy = pane_r.height / max(orig_h, 1.0)
+                    for vis, (ltype, payload) in vis_links:
+                        mapped_r = pymupdf.Rect(
+                            pane_r.x0 + vis.x0 * sx,
+                            pane_r.y0 + vis.y0 * sy,
+                            pane_r.x0 + vis.x1 * sx,
+                            pane_r.y0 + vis.y1 * sy,
+                        )
+                        if mapped_r.width <= 0.5 or mapped_r.height <= 0.5:
+                            continue
+                        if ltype == "uri":
+                            with contextlib.suppress(Exception):
+                                op.insert_link(
+                                    {
+                                        "kind": pymupdf.LINK_URI,
+                                        "from": mapped_r,
+                                        "uri": payload["uri"],
+                                    }
+                                )
+                                links_written += 1
+                        elif ltype == "goto":
+                            tp_orig = int(payload["page"])
+                            tp_out = (
+                                (2 * tp_orig + (1 if is_tgt_side else 0))
+                                if layout == "interleaved"
+                                else tp_orig
+                            )
+                            if 0 <= tp_out < total_out:
+                                t_pane_r, t_ow, t_oh = _target_pane_rect(tp_orig, is_tgt_side)
+                                dest_x, dest_y = t_pane_r.x0, t_pane_r.y0
+                                raw_to = payload.get("to")
+                                if raw_to is not None:
+                                    tx = getattr(raw_to, "x", None)
+                                    ty = getattr(raw_to, "y", None)
+                                    if isinstance(raw_to, (tuple, list)) and len(raw_to) >= 2:
+                                        tx, ty = float(raw_to[0]), float(raw_to[1])
+                                    if isinstance(tx, (int, float)) and isinstance(
+                                        ty, (int, float)
+                                    ):
+                                        tsx = t_pane_r.width / max(t_ow, 1.0)
+                                        tsy = t_pane_r.height / max(t_oh, 1.0)
+                                        dest_x = max(
+                                            t_pane_r.x0,
+                                            min(t_pane_r.x1, t_pane_r.x0 + float(tx) * tsx),
+                                        )
+                                        dest_y = max(
+                                            t_pane_r.y0,
+                                            min(t_pane_r.y1, t_pane_r.y0 + float(ty) * tsy),
+                                        )
+                                with contextlib.suppress(Exception):
+                                    op.insert_link(
+                                        {
+                                            "kind": pymupdf.LINK_GOTO,
+                                            "from": mapped_r,
+                                            "page": tp_out,
+                                            "to": pymupdf.Point(dest_x, dest_y),
+                                        }
+                                    )
+                                    links_written += 1
+
+            for opno, old_lk in incoming_links:
+                opage = bi_doc[opno]
+                with contextlib.suppress(Exception):
+                    opage.delete_link(old_lk)
+                    vis_from = clamp_visual_rect(old_lk["from"], opage)
+                    re_lk: dict[str, Any] = {
+                        "kind": pymupdf.LINK_GOTO,
+                        "from": to_unrotated_rect(vis_from, opage),
+                        "page": int(old_lk["page"]),
+                    }
+                    raw_to = old_lk.get("to")
+                    if raw_to is not None:
+                        tx = getattr(raw_to, "x", None)
+                        ty = getattr(raw_to, "y", None)
+                        if isinstance(tx, (int, float)) and isinstance(ty, (int, float)):
+                            re_lk["to"] = pymupdf.Point(float(tx), float(ty))
+                    opage.insert_link(re_lk)
+
+            toc_written = _clean_and_apply_toc(bi_doc, saved_toc)
+            # Serialize BEFORE closing handles so Windows never self-locks `target_out` (#33)
+            raw_bi_bytes = bi_doc.tobytes(garbage=3, deflate=True)
+    finally:
+        src_doc.close()
+        tgt_doc.close()
+        bi_doc.close()
+
+    if need_full_rebuild or raw_bi_bytes is None:
+        return build_bilingual_pdf(
+            source_pdf_path, translated_pdf_path, target_out, layout=layout, gap_pt=gap_pt
+        )
+
+    actual_out = atomic_write_bytes(target_out, raw_bi_bytes)
+
+    return PdfRenderReport(
+        output_path=str(actual_out),
+        pages_rendered=len(affected),
+        rendered_page_indices=affected,
         links_preserved=links_written,
         toc_entries_written=toc_written,
         warnings=warnings,

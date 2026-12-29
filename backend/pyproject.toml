@@ -24,6 +24,10 @@ dependencies = [
     "lxml>=5.0",
     "beautifulsoup4>=4.12",
     "markdown-it-py>=3.0",
+    "fastapi>=0.115,<1.0",
+    "uvicorn[standard]>=0.30,<1.0",
+    "python-multipart>=0.0.9",
+    "pywebview>=5.0",
 ]
 
 [project.optional-dependencies]
@@ -50,5 +54,8 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.File", "fastapi.Form"]
+
 [tool.ruff.lint.isort]
-known-first-party = ["app", "eval", "scripts"]
+known-first-party = ["app", "desktop", "eval", "scripts"]

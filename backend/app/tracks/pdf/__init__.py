@@ -43,7 +43,9 @@ from .renderer import (
     layout_tokens_into_box,
     render_bilingual_html,
     render_translated_pdf,
+    rerender_pdf_pages,
     split_spans_for_anchors,
+    update_bilingual_pdf_pages,
 )
 from .tables import (
     CellWordToken,
@@ -99,8 +101,10 @@ __all__ = [
     "order_boxes_reading_flow",
     "render_bilingual_html",
     "render_translated_pdf",
+    "rerender_pdf_pages",
     "resolve_yolo_model_path",
     "split_spans_for_anchors",
     "to_unrotated_rect",
     "to_visual_rect",
+    "update_bilingual_pdf_pages",
 ]

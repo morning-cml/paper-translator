@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable
 
 from pydantic import BaseModel, Field
@@ -74,6 +75,7 @@ class TranslationBrain:
         use_llm_profiling: bool = False,
         progress_cb: Callable[[int, int, int], None] | None = None,
         cancel_event: asyncio.Event | None = None,
+        mark_completed: bool = True,
     ) -> TranslationRunResult:
         """Run or resume the 4-stage pipeline on `doc` (updating translated spans in-place)."""
         # Create or load durable job record
@@ -314,10 +316,20 @@ class TranslationBrain:
                 else ""
             )
 
+            db_status = (
+                final_status
+                if (mark_completed or final_status == JobStatus.FAILED)
+                else JobStatus.RUNNING
+            )
+            db_stage = (
+                final_stage
+                if (mark_completed or final_status == JobStatus.FAILED)
+                else JobStage.CRITIC
+            )
             self.job_store.update_job(
                 jid,
-                status=final_status,
-                current_stage=final_stage,
+                status=db_status,
+                current_stage=db_stage,
                 total_blocks=stage3_stats.total_translatable,
                 completed_blocks=stage3_stats.translated_blocks,
                 failed_blocks=stage3_stats.failed_blocks,
@@ -343,10 +355,14 @@ class TranslationBrain:
             )
             raise
         except Exception as exc:
+            raw_err = f"{type(exc).__name__}: {exc}"
+            if self.config.api_key and len(self.config.api_key.strip()) >= 6:
+                raw_err = raw_err.replace(self.config.api_key.strip(), "***REDACTED***")
+            safe_err = re.sub(r"\bsk-[A-Za-z0-9_\-]{12,}\b", "***REDACTED***", raw_err)
             self.job_store.update_job(
                 jid,
                 status=JobStatus.FAILED,
-                error_message=f"{type(exc).__name__}: {exc}",
+                error_message=safe_err,
             )
             raise
 
@@ -357,6 +373,7 @@ class TranslationBrain:
         *,
         progress_cb: Callable[[int, int, int], None] | None = None,
         cancel_event: asyncio.Event | None = None,
+        mark_completed: bool = True,
     ) -> TranslationRunResult:
         """Resume a job paused at `awaiting_glossary_review`, honoring edited/locked terms."""
         job = self.job_store.get_job(job_id)
@@ -368,4 +385,5 @@ class TranslationBrain:
             glossary_approved=True,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
+            mark_completed=mark_completed,
         )

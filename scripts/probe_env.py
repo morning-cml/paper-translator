@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.metadata
 import json
 import os
 import shutil
@@ -123,6 +124,10 @@ def _check_packages() -> dict[str, dict[str, Any]]:
         ("lxml", "lxml"),
         ("beautifulsoup4", "bs4"),
         ("markdown-it-py", "markdown_it"),
+        ("fastapi", "fastapi"),
+        ("uvicorn", "uvicorn"),
+        ("python-multipart", "python_multipart"),
+        ("pywebview", "webview"),
         ("pytest", "pytest"),
         ("pytest-asyncio", "pytest_asyncio"),
         ("ruff", "ruff"),
@@ -132,6 +137,8 @@ def _check_packages() -> dict[str, dict[str, Any]]:
         ("app.tracks.latex", "app.tracks.latex"),
         ("app.tracks.pdf", "app.tracks.pdf"),
         ("app.tracks.formats", "app.tracks.formats"),
+        ("app.main", "app.main"),
+        ("app.services", "app.services"),
     ]
     results: dict[str, dict[str, Any]] = {}
     for label, mod_name in specs:
@@ -149,6 +156,11 @@ def _check_packages() -> dict[str, dict[str, Any]]:
         try:
             mod = importlib.import_module(mod_name)
             version = getattr(mod, "__version__", None) or getattr(mod, "VersionBind", None)
+            if version is None:
+                try:
+                    version = importlib.metadata.version(label)
+                except importlib.metadata.PackageNotFoundError:
+                    version = None
             if version is None and mod_name == "app.ir":
                 version = getattr(mod, "IR_SCHEMA_VERSION", "ok")
             elif version is None and mod_name == "app.db":
@@ -161,6 +173,10 @@ def _check_packages() -> dict[str, dict[str, Any]]:
                 version = getattr(mod, "TRACK_B_VERSION", "ok")
             elif version is None and mod_name == "app.tracks.formats":
                 version = getattr(mod, "TRACK_C_VERSION", "ok")
+            elif version is None and mod_name == "app.main":
+                version = getattr(mod, "APP_VERSION", "ok")
+            elif version is None and mod_name == "app.services":
+                version = "ok"
             elif version is None and mod_name == "rapidocr_onnxruntime":
                 version = "installed"
             results[label] = {"installed": True, "version": str(version) if version else "unknown"}
@@ -276,6 +292,12 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
     gpu = _check_gpu()
     webview2 = _check_webview2()
     old_assets = _check_old_repo_assets(old_repo)
+    frontend_dist_index = _REPO_ROOT / "frontend" / "dist" / "index.html"
+    frontend_info = {
+        "dist_exists": frontend_dist_index.is_file(),
+        "dist_index": str(frontend_dist_index),
+        "launcher_exists": (_REPO_ROOT / "desktop" / "launcher.py").is_file(),
+    }
 
     m0_pkgs = ("pydantic", "pymupdf", "pdfplumber", "pytest", "pytest-asyncio", "ruff", "app.ir")
     m1_pkgs = ("httpx", "app.db", "app.brain")
@@ -295,10 +317,19 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
         "app.tracks.pdf",
         "app.tracks.formats",
     )
+    m4_pkgs = (
+        "fastapi",
+        "uvicorn",
+        "python-multipart",
+        "pywebview",
+        "app.main",
+        "app.services",
+    )
     m0_pkgs_ok = all(packages[k]["installed"] for k in m0_pkgs)
     m1_pkgs_ok = all(packages[k]["installed"] for k in m1_pkgs)
     m2_pkgs_ok = all(packages[k]["installed"] for k in m2_pkgs)
     m3_pkgs_ok = all(packages[k]["installed"] for k in m3_pkgs)
+    m4_pkgs_ok = all(packages[k]["installed"] for k in m4_pkgs)
     tex_ok = toolchains["latexmk"]["present"] and (
         toolchains["xelatex"]["present"] or toolchains["lualatex"]["present"]
     )
@@ -306,18 +337,27 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
     m1_ready = m0_ready and m1_pkgs_ok
     m2_ready = m1_ready and m2_pkgs_ok and tex_ok
     m3_ready = m2_ready and m3_pkgs_ok
+    m4_ready = (
+        m3_ready
+        and m4_pkgs_ok
+        and toolchains["node"]["present"]
+        and frontend_info["dist_exists"]
+        and frontend_info["launcher_exists"]
+    )
 
     return {
         "m0_ready": m0_ready,
         "m1_ready": m1_ready,
         "m2_ready": m2_ready,
         "m3_ready": m3_ready,
+        "m4_ready": m4_ready,
         "python": py_info,
         "sqlite": sqlite_info,
         "packages": packages,
         "toolchains": toolchains,
         "gpu": gpu,
         "webview2": webview2,
+        "frontend": frontend_info,
         "old_repo_readonly": old_assets,
     }
 
@@ -335,6 +375,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
         f"Overall M1    : {'[OK] READY' if report.get('m1_ready') else '[FAIL] NOT READY'}",
         f"Overall M2    : {'[OK] READY' if report.get('m2_ready') else '[FAIL] NOT READY'}",
         f"Overall M3    : {'[OK] READY' if report.get('m3_ready') else '[FAIL] NOT READY'}",
+        f"Overall M4    : {'[OK] READY' if report.get('m4_ready') else '[FAIL] NOT READY'}",
         f"Python        : {py_tag} {py['version']} ({py['executable']})",
         (
             f"  Isolation   : in_expected_env={py['in_expected_env']}, "
@@ -343,7 +384,7 @@ def format_probe_report(report: dict[str, Any]) -> str:
         ),
         f"SQLite        : {sq_tag} version={sq['sqlite_version']}, fts5={sq['fts5_enabled']}",
         "",
-        "Python Packages (M0 + M1 + M2 + M3):",
+        "Python Packages (M0 + M1 + M2 + M3 + M4):",
     ]
     for name, info in report["packages"].items():
         tag = "[OK]" if info["installed"] else "[FAIL]"
@@ -366,6 +407,11 @@ def format_probe_report(report: dict[str, Any]) -> str:
     lines.append(
         f"  {'[OK]' if wv['present'] else '[WARN]'} {'webview2':10s} "
         f"{wv['version'] if wv['present'] else 'not detected'}"
+    )
+    fe = report.get("frontend") or {}
+    lines.append(
+        f"  {'[OK]' if fe.get('dist_exists') else '[WARN]'} {'frontend':10s} "
+        f"{fe.get('dist_index') if fe.get('dist_exists') else 'dist not built'}"
     )
 
     old = report["old_repo_readonly"]
@@ -406,6 +452,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         and report.get("m1_ready", False)
         and report.get("m2_ready", False)
         and report.get("m3_ready", False)
+        and report.get("m4_ready", False)
     ):
         return 1
     return 0
