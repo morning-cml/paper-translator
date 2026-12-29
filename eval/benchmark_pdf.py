@@ -30,7 +30,7 @@ for _p in (str(_REPO_ROOT), str(_BACKEND_DIR)):
 
 from app.brain.client import MockLLMClient  # noqa: E402
 from app.brain.pipeline import TranslationBrain  # noqa: E402
-from app.config import AppConfig  # noqa: E402
+from app.config import AppConfig, discover_legacy_repo_root  # noqa: E402
 from app.db.database import WorkbenchDB  # noqa: E402
 from app.ir.enums import BlockType  # noqa: E402
 from app.tracks.pdf import PdfPipelineOptions, TrackBPdfPipeline  # noqa: E402
@@ -45,8 +45,11 @@ from eval.metrics import (  # noqa: E402
     has_target_script,
 )
 
-DEFAULT_LEGACY_ORIGINALS = Path(
-    r"C:\Users\test\Desktop\create\Translation\documents\originals"
+_legacy_root = discover_legacy_repo_root()
+DEFAULT_LEGACY_ORIGINALS = (
+    (_legacy_root / "documents" / "originals")
+    if _legacy_root is not None
+    else (_REPO_ROOT / "benchmarks" / "private" / "originals")
 )
 
 DEFAULT_PDF_BENCHMARKS: list[dict[str, str]] = [

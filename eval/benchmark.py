@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -69,6 +70,11 @@ def load_manifest(manifest_path: str | Path) -> BenchmarkManifest:
 
 
 def resolve_benchmark_path(entry: BenchmarkEntry, repo_root: Path) -> Path:
+    raw = entry.path.replace("\\", "/")
+    legacy_env = (os.environ.get("PAPER_TRANSLATOR_LEGACY_REPO") or "").strip()
+    if legacy_env and raw.startswith("../Translation/"):
+        rel = raw[len("../Translation/") :]
+        return (Path(legacy_env) / rel).resolve()
     candidate = Path(entry.path)
     if candidate.is_absolute():
         return candidate

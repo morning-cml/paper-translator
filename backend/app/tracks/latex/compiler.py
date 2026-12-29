@@ -32,7 +32,7 @@ from app.ir.models import BlockNode
 
 from .loader import normalize_rel_posix
 from .parser import LatexBlockBinding, ParsedLatexDocument
-from .preamble import DEFAULT_TEXLIVE_BIN
+from .preamble import discover_texlive_bin_dirs
 from .reconstructor import (
     ReconstructedLatexProject,
     escape_latex_text,
@@ -132,12 +132,8 @@ class LatexCompileResult(BaseModel):
 
 
 def discover_texlive_toolchain(texlive_bin: str | Path | None = None) -> LatexToolchain:
-    """Locate local TeX Live 2026 binaries without modifying system PATH or TeX config."""
-    candidates: list[Path] = []
-    if texlive_bin is not None:
-        candidates.append(Path(texlive_bin))
-    if DEFAULT_TEXLIVE_BIN.is_dir():
-        candidates.append(DEFAULT_TEXLIVE_BIN)
+    """Locate local TeX Live binaries without modifying system PATH or TeX config."""
+    candidates = discover_texlive_bin_dirs(texlive_bin)
 
     def _find(tool: str) -> str | None:
         exe_names = (f"{tool}.exe", tool) if os.name == "nt" else (tool,)

@@ -29,11 +29,38 @@ from .languages import normalize_lang_code
 if TYPE_CHECKING:
     from .db.database import WorkbenchDB
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = Path("data/config.json")
 DEFAULT_DB_PATH = Path("data/workbench.db")
-DEFAULT_LEGACY_GLOSSARY_CSV = Path(
-    r"C:\Users\test\Desktop\create\Translation\app\glossary\cs_terms.csv"
-)
+BUILTIN_CS_GLOSSARY_CSV = Path(__file__).resolve().parent / "db" / "seed_cs_terms.csv"
+
+
+def discover_legacy_repo_root() -> Path | None:
+    """Locate optional read-only legacy v1 repo via env var or sibling `Translation` folder.
+
+    Returns ``None`` when not present (normal for standalone/external installations).
+    """
+    env_override = (os.environ.get("PAPER_TRANSLATOR_LEGACY_REPO") or "").strip()
+    if env_override:
+        cand = Path(env_override)
+        return cand if cand.is_dir() else None
+    sibling = _REPO_ROOT.parent / "Translation"
+    if sibling.is_dir():
+        return sibling
+    return None
+
+
+def resolve_default_glossary_csv() -> Path:
+    """Return optional legacy v1 CSV if present, otherwise the bundled CS starter glossary."""
+    legacy_root = discover_legacy_repo_root()
+    if legacy_root is not None:
+        legacy_csv = legacy_root / "app" / "glossary" / "cs_terms.csv"
+        if legacy_csv.is_file():
+            return legacy_csv
+    return BUILTIN_CS_GLOSSARY_CSV
+
+
+DEFAULT_LEGACY_GLOSSARY_CSV = resolve_default_glossary_csv()
 
 PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "deepseek": {
@@ -185,7 +212,9 @@ class AppConfig(BaseModel):
     tm_fuzzy_hint_threshold: float = Field(default=0.78, ge=0.0, le=1.0)
 
     db_path: str = str(DEFAULT_DB_PATH)
-    legacy_glossary_csv: str = str(DEFAULT_LEGACY_GLOSSARY_CSV)
+    legacy_glossary_csv: str = Field(
+        default_factory=lambda: str(resolve_default_glossary_csv())
+    )
 
     proxy: str = ""
     use_system_proxy: bool = True

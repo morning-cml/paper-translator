@@ -22,14 +22,27 @@ import pymupdf
 import uharfbuzz as hb
 from fontTools.ttLib import TTFont
 
+from app.config import discover_legacy_repo_root
 from app.ir.models import TextStyle
 from app.languages import normalize_lang_code
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
-DEFAULT_LEGACY_FONT_DIR = Path(r"C:\Users\test\Desktop\create\Translation\app\fonts")
 DEFAULT_LOCAL_FONT_DIR = _REPO_ROOT / "data" / "fonts"
 DEFAULT_FONT_CACHE_DIR = _REPO_ROOT / "data" / "font_cache"
-WINDOWS_FONT_DIR = Path(r"C:\Windows\Fonts")
+WINDOWS_FONT_DIR = Path(os.environ.get("WINDIR") or r"C:\Windows") / "Fonts"
+
+
+def discover_legacy_font_dir() -> Path | None:
+    """Locate optional read-only legacy v1 static font directory, or None if absent."""
+    legacy_root = discover_legacy_repo_root()
+    if legacy_root is not None:
+        cand = legacy_root / "app" / "fonts"
+        if cand.is_dir():
+            return cand
+    return None
+
+
+DEFAULT_LEGACY_FONT_DIR: Path | None = discover_legacy_font_dir()
 
 # CJK / Kana / Hangul / Cyrillic / Latin / Math range helpers
 _WHITESPACE_ONLY = frozenset({" ", "\t", "\u00a0", "\u2002", "\u2003", "\u2009", "\u3000"})
@@ -317,8 +330,12 @@ class FontFallbackEngine:
             )
 
     def _discover_static_fonts(self, extra_dirs: list[Path]) -> None:
-        cjk_dirs = [*extra_dirs, DEFAULT_LOCAL_FONT_DIR, DEFAULT_LEGACY_FONT_DIR, WINDOWS_FONT_DIR]
-        win_dirs = [*extra_dirs, DEFAULT_LOCAL_FONT_DIR, WINDOWS_FONT_DIR, DEFAULT_LEGACY_FONT_DIR]
+        env_font_dir_raw = (os.environ.get("PAPER_TRANSLATOR_FONT_DIR") or "").strip()
+        env_dirs = [Path(env_font_dir_raw)] if env_font_dir_raw else []
+        legacy_dir = discover_legacy_font_dir()
+        legacy_dirs = [legacy_dir] if legacy_dir is not None else []
+        cjk_dirs = [*extra_dirs, *env_dirs, DEFAULT_LOCAL_FONT_DIR, *legacy_dirs, WINDOWS_FONT_DIR]
+        win_dirs = [*extra_dirs, *env_dirs, DEFAULT_LOCAL_FONT_DIR, WINDOWS_FONT_DIR, *legacy_dirs]
 
         # Chinese (Simplified) — prefers static Noto Serif/Sans from read-only legacy assets
         self._register_if_found(

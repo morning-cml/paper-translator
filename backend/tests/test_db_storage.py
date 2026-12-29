@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app.config import DEFAULT_LEGACY_GLOSSARY_CSV
+from app.config import BUILTIN_CS_GLOSSARY_CSV, DEFAULT_LEGACY_GLOSSARY_CSV
 from app.db import (
     GlossaryStore,
     JobQueueStore,
@@ -236,15 +236,42 @@ def test_glossary_strict_direction_filtering_and_legacy_csv_readonly_import(tmp_
             target_lang="zh",
             domain="computer_science",
         )
-        assert report.total_rows == 184
-        assert report.unique_terms == 183
-        assert report.inserted == 183
-        assert report.skipped_duplicates == 1  # duplicate `throughput` deduplicated
+        is_builtin_seed = (
+            DEFAULT_LEGACY_GLOSSARY_CSV.resolve() == BUILTIN_CS_GLOSSARY_CSV.resolve()
+        )
+        if is_builtin_seed:
+            assert report.total_rows == 183
+            assert report.unique_terms == 183
+            assert report.inserted == 183
+            assert report.skipped_duplicates == 0
+        else:
+            assert report.total_rows == 184
+            assert report.unique_terms == 183
+            assert report.inserted == 183
+            assert report.skipped_duplicates == 1  # duplicate `throughput` deduplicated
 
-        # Legacy CSV was strictly read-only (unchanged mtime and size)
+        # Legacy/seed CSV was strictly read-only (unchanged mtime and size)
         stat_after = DEFAULT_LEGACY_GLOSSARY_CSV.stat()
         assert stat_before.st_mtime_ns == stat_after.st_mtime_ns
         assert stat_before.st_size == stat_after.st_size
+
+        # Always verify duplicate-row deduplication even when legacy v1 repo is absent
+        dup_csv = tmp_path / "dup_throughput.csv"
+        dup_csv.write_text(
+            "en,zh,note\nthroughput,吞吐量,first\nthroughput,吞吐率,dup\nlatency,延迟,\n",
+            encoding="utf-8",
+        )
+        with WorkbenchDB(tmp_path / "dup_check.db") as dup_db:
+            dup_rep = GlossaryStore(dup_db).import_csv_readonly(
+                dup_csv,
+                source_lang="en",
+                target_lang="zh",
+                domain="computer_science",
+            )
+            assert dup_rep.total_rows == 3
+            assert dup_rep.unique_terms == 2
+            assert dup_rep.inserted == 2
+            assert dup_rep.skipped_duplicates == 1
 
         # Direction isolation #18: en->zh terms MUST NOT leak into other language pairs
         for bad_src, bad_tgt in (

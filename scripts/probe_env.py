@@ -1,10 +1,11 @@
-"""Read-only environment probe for PaperTranslator v2 (Windows GBK-safe).
+"""Read-only environment probe for PaperTranslator v2 (Windows GBK-safe & portable).
 
 Verifies:
-- Strict Conda environment isolation (`paper-workbench`, rejecting MSYS2/base Python)
-- SQLite FTS5 capability and installed M0 Python packages
-- Pre-installed local toolchains (TeX Live 2026, Node 22, Pandoc, Git, gh, GPU, Rust, WebView2)
-- Read-only availability of legacy v1 benchmark PDFs, model, fonts, and glossary
+- Strict Python environment isolation (project `.venv` or Conda env `paper-workbench`,
+  Python 3.11+, rejecting MSYS2 / Conda base / system Python)
+- SQLite FTS5 capability and installed M0-M5 Python packages
+- Auto-discovered local toolchains (TeX Live, Node.js, Pandoc, Git, gh, Conda, GPU, Rust, WebView2)
+- Optional read-only legacy v1 assets (benchmark PDFs, YOLO model, Noto fonts, glossary)
 """
 
 from __future__ import annotations
@@ -30,13 +31,145 @@ if str(_REPO_ROOT) not in sys.path:
 from eval.console import safe_print  # noqa: E402
 
 EXPECTED_ENV_NAME = "paper-workbench"
-DEFAULT_CONDA_ENV_PYTHON = Path(r"D:\miniconda3\envs\paper-workbench\python.exe")
-DEFAULT_TEXLIVE_BIN = Path(r"C:\Users\test\texlive\2026\bin\windows")
-DEFAULT_NODE22_DIR = Path(r"C:\Users\test\node22")
-DEFAULT_OLD_REPO = Path(r"C:\Users\test\Desktop\create\Translation")
 
 
-def _run_version(cmd: list[str], timeout: float = 5.0) -> str | None:
+def discover_texlive_bin() -> Path | None:
+    """Auto-discover local TeX Live / MiKTeX binary directory without hardcoded usernames."""
+    for env_key in ("PAPER_TRANSLATOR_TEXLIVE_BIN", "TEXLIVE_BIN"):
+        raw = (os.environ.get(env_key) or "").strip()
+        if raw:
+            cand = Path(raw)
+            if cand.is_dir():
+                return cand
+
+    for tool in ("xelatex", "latexmk", "lualatex", "kpsewhich"):
+        found = shutil.which(tool)
+        if found:
+            return Path(found).parent
+
+    if os.name == "nt":
+        for root in (Path.home() / "texlive", Path(r"C:\texlive"), Path(r"D:\texlive")):
+            if not root.is_dir():
+                continue
+            try:
+                year_dirs = sorted(
+                    (p for p in root.iterdir() if p.is_dir()),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for yd in year_dirs:
+                for sub in ("windows", "win32"):
+                    cand = yd / "bin" / sub
+                    if cand.is_dir():
+                        return cand
+        for base in (
+            Path(os.environ.get("LOCALAPPDATA") or "") / "Programs" / "MiKTeX",
+            Path(os.environ.get("PROGRAMFILES") or r"C:\Program Files") / "MiKTeX",
+        ):
+            cand = base / "miktex" / "bin" / "x64"
+            if cand.is_dir():
+                return cand
+    else:
+        for root in (Path.home() / "texlive", Path("/usr/local/texlive")):
+            if not root.is_dir():
+                continue
+            try:
+                year_dirs = sorted(
+                    (p for p in root.iterdir() if p.is_dir()),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for yd in year_dirs:
+                bin_parent = yd / "bin"
+                if bin_parent.is_dir():
+                    for sub in sorted(bin_parent.iterdir()):
+                        if sub.is_dir():
+                            return sub
+    return None
+
+
+def discover_node_dir() -> Path | None:
+    """Auto-discover local Node.js directory via env var, PATH, or standard install paths."""
+    env_dir = (os.environ.get("PAPER_WORKBENCH_NODE_DIR") or "").strip()
+    if env_dir:
+        cand = Path(env_dir)
+        exe = cand / ("node.exe" if os.name == "nt" else "node")
+        if exe.is_file():
+            return cand
+
+    found = shutil.which("node")
+    if found:
+        return Path(found).parent
+
+    if os.name == "nt":
+        candidates: list[Path] = []
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+            val = (os.environ.get(env_key) or "").strip()
+            if val:
+                candidates.append(Path(val) / "nodejs")
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "Programs" / "nodejs")
+        nvm_link = (os.environ.get("NVM_SYMLINK") or "").strip()
+        if nvm_link:
+            candidates.append(Path(nvm_link))
+        candidates.extend([Path.home() / "node22", Path.home() / "nodejs"])
+        for cand in candidates:
+            if (cand / "node.exe").is_file():
+                return cand
+    return None
+
+
+def discover_conda_exe() -> Path | None:
+    """Auto-discover local conda executable via CONDA_EXE, PATH, or standard install roots."""
+    env_conda = (os.environ.get("CONDA_EXE") or "").strip()
+    if env_conda:
+        p = Path(env_conda)
+        if p.is_file():
+            return p
+
+    for name in ("conda.exe", "conda.bat", "conda") if os.name == "nt" else ("conda",):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+
+    if os.name == "nt":
+        bases: list[Path] = [Path.home()]
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            bases.extend([Path(local_app), Path(local_app) / "Continuum"])
+        bases.extend([Path(r"C:\ProgramData"), Path("C:/"), Path("D:/")])
+        for base in bases:
+            for distro in ("miniconda3", "anaconda3", "miniforge3", "mambaforge"):
+                for rel in ("Scripts/conda.exe", "condabin/conda.bat"):
+                    cand = base / distro / rel
+                    if cand.is_file():
+                        return cand
+    return None
+
+
+def discover_legacy_repo() -> Path | None:
+    """Locate optional read-only legacy v1 repo via env var or sibling `Translation` directory."""
+    env_override = (os.environ.get("PAPER_TRANSLATOR_LEGACY_REPO") or "").strip()
+    if env_override:
+        cand = Path(env_override)
+        return cand if cand.is_dir() else None
+    sibling = _REPO_ROOT.parent / "Translation"
+    if sibling.is_dir():
+        return sibling
+    return None
+
+
+def _run_version(
+    cmd: list[str],
+    timeout: float = 5.0,
+    *,
+    require_zero: bool = False,
+) -> str | None:
     try:
         proc = subprocess.run(
             cmd,
@@ -48,6 +181,8 @@ def _run_version(cmd: list[str], timeout: float = 5.0) -> str | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        return None
+    if require_zero and proc.returncode != 0:
         return None
     output = (proc.stdout or proc.stderr or "").strip()
     if not output:
@@ -74,11 +209,34 @@ def _check_sqlite_fts5() -> dict[str, Any]:
     }
 
 
-def _check_python_isolation(executable: str | None = None) -> dict[str, Any]:
+def _check_python_isolation(
+    executable: str | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
     exe_str = executable if executable is not None else sys.executable
-    exe_path = Path(exe_str).resolve() if exe_str else Path("")
-    lowered = str(exe_path).lower()
-    is_msys2 = "msys64" in lowered or "mingw" in lowered
+    root = repo_root if repo_root is not None else _REPO_ROOT
+
+    # Preserve `.venv` launcher paths without collapsing symlinks to base Python
+    abs_exe = os.path.abspath(exe_str) if exe_str else ""
+    lowered = abs_exe.replace("/", "\\").lower() if os.name == "nt" else abs_exe.lower()
+
+    resolved_lower = lowered
+    if abs_exe and os.path.exists(abs_exe):
+        try:
+            real_str = str(Path(abs_exe).resolve())
+            resolved_lower = (
+                real_str.replace("/", "\\").lower() if os.name == "nt" else real_str.lower()
+            )
+        except OSError:
+            resolved_lower = lowered
+
+    is_msys2 = (
+        "msys64" in lowered
+        or "mingw" in lowered
+        or "msys64" in resolved_lower
+        or "mingw" in resolved_lower
+    )
     is_conda_base = any(
         lowered.endswith(suffix)
         for suffix in (
@@ -86,21 +244,56 @@ def _check_python_isolation(executable: str | None = None) -> dict[str, Any]:
             r"\anaconda3\python.exe",
             r"\miniforge3\python.exe",
             r"\mambaforge\python.exe",
+            "/miniconda3/bin/python",
+            "/anaconda3/bin/python",
+            "/miniforge3/bin/python",
+            "/mambaforge/bin/python",
         )
     )
-    in_expected_env = f"{os.sep}envs{os.sep}{EXPECTED_ENV_NAME}{os.sep}".lower() in lowered
+
+    in_conda_env = f"{os.sep}envs{os.sep}{EXPECTED_ENV_NAME}{os.sep}".lower() in lowered
+
+    expected_venv_candidates: set[str] = set()
+    for base_root in (Path(os.path.abspath(str(root))), root.resolve()):
+        for rel in (Path(".venv") / "Scripts" / "python.exe", Path(".venv") / "bin" / "python"):
+            cand = os.path.abspath(str(base_root / rel))
+            expected_venv_candidates.add(
+                cand.replace("/", "\\").lower() if os.name == "nt" else cand.lower()
+            )
+    in_project_venv = lowered in expected_venv_candidates
+
+    # On Windows, `.venv\Scripts\python.exe` is a copied launcher (not a symlink),
+    # so inspect `pyvenv.cfg` to catch `.venv` created from MSYS2/MinGW Python.
+    if in_project_venv and not is_msys2:
+        pyvenv_cfg = Path(abs_exe).parent.parent / "pyvenv.cfg"
+        if pyvenv_cfg.is_file():
+            try:
+                cfg_low = pyvenv_cfg.read_text(encoding="utf-8", errors="replace").lower()
+                if "msys64" in cfg_low or "mingw" in cfg_low:
+                    is_msys2 = True
+            except OSError:
+                pass
+
+    in_expected_env = in_conda_env or in_project_venv
+    env_kind = "venv" if in_project_venv else ("conda" if in_conda_env else "unknown")
+
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     py_311 = sys.version_info[:2] == (3, 11)
+    py_311_plus = sys.version_info >= (3, 11)
 
-    ok = in_expected_env and py_311 and not is_msys2 and not is_conda_base
+    ok = in_expected_env and py_311_plus and not is_msys2 and not is_conda_base
     return {
-        "executable": str(exe_path),
+        "executable": abs_exe,
         "version": py_ver,
-        "expected_env": EXPECTED_ENV_NAME,
+        "expected_env": f".venv | {EXPECTED_ENV_NAME}",
+        "env_kind": env_kind,
+        "in_conda_env": in_conda_env,
+        "in_project_venv": in_project_venv,
         "in_expected_env": in_expected_env,
         "is_msys2": is_msys2,
         "is_conda_base": is_conda_base,
         "is_python_311": py_311,
+        "is_python_311_plus": py_311_plus,
         "stdout_encoding": getattr(sys.stdout, "encoding", None) or "unknown",
         "ok": ok,
     }
@@ -145,10 +338,23 @@ def _check_packages() -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
     for label, mod_name in specs:
         if mod_name == "ruff":
-            ruff_exe = Path(sys.executable).parent / "Scripts" / "ruff.exe"
-            version = _run_version([str(ruff_exe), "--version"]) if ruff_exe.is_file() else None
+            exe_parent = Path(sys.executable).parent
+            ruff_candidates = (
+                exe_parent / "ruff.exe",
+                exe_parent / "Scripts" / "ruff.exe",
+                exe_parent / "ruff",
+            )
+            version: str | None = None
+            for ruff_exe in ruff_candidates:
+                if ruff_exe.is_file():
+                    version = _run_version([str(ruff_exe), "--version"], require_zero=True)
+                    if version is not None:
+                        break
             if version is None:
-                version = _run_version([sys.executable, "-m", "ruff", "--version"])
+                version = _run_version(
+                    [sys.executable, "-m", "ruff", "--version"],
+                    require_zero=True,
+                )
             results[label] = {
                 "installed": version is not None,
                 "version": version,
@@ -242,7 +448,7 @@ def _check_gpu() -> dict[str, Any]:
     return {"present": summary is not None, "summary": summary}
 
 
-def _check_old_repo_assets(old_repo: Path) -> dict[str, Any]:
+def _check_old_repo_assets(old_repo: Path | None) -> dict[str, Any]:
     rel_assets = {
         "benchmark_robot_peer_pdf": (
             "documents/originals/"
@@ -258,44 +464,69 @@ def _check_old_repo_assets(old_repo: Path) -> dict[str, Any]:
         "glossary_cs_terms": "app/glossary/cs_terms.csv",
     }
     items: dict[str, dict[str, Any]] = {}
+    root_exists = bool(old_repo is not None and old_repo.is_dir())
     for key, rel in rel_assets.items():
-        p = old_repo / rel
-        exists = p.is_file()
-        items[key] = {
-            "exists": exists,
-            "path": str(p),
-            "size_bytes": p.stat().st_size if exists else 0,
-        }
+        if old_repo is not None and root_exists:
+            p = old_repo / rel
+            exists = p.is_file()
+            items[key] = {
+                "exists": exists,
+                "path": str(p),
+                "size_bytes": p.stat().st_size if exists else 0,
+            }
+        else:
+            items[key] = {
+                "exists": False,
+                "path": None,
+                "size_bytes": 0,
+            }
     return {
-        "root": str(old_repo),
-        "root_exists": old_repo.is_dir(),
+        "root": str(old_repo) if old_repo is not None else None,
+        "root_exists": root_exists,
+        "optional": True,
         "assets": items,
     }
 
 
-def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
-    """Collect full read-only environment diagnostics."""
+def collect_probe_report(old_repo: Path | None = None) -> dict[str, Any]:
+    """Collect full read-only environment diagnostics using portable auto-discovery."""
     py_info = _check_python_isolation()
     sqlite_info = _check_sqlite_fts5()
     packages = _check_packages()
 
+    tl_bin = discover_texlive_bin()
+    node_dir = discover_node_dir()
+    conda_exe = discover_conda_exe()
+    resolved_old_repo = old_repo if old_repo is not None else discover_legacy_repo()
+
+    exe_suffix = ".exe" if os.name == "nt" else ""
     toolchains = {
-        "xelatex": _probe_binary(DEFAULT_TEXLIVE_BIN / "xelatex.exe", "xelatex", "--version"),
-        "lualatex": _probe_binary(DEFAULT_TEXLIVE_BIN / "lualatex.exe", "lualatex", "--version"),
-        "latexmk": _probe_binary(DEFAULT_TEXLIVE_BIN / "latexmk.exe", "latexmk", "--version"),
-        "synctex": _probe_binary(DEFAULT_TEXLIVE_BIN / "synctex.exe", "synctex", "help"),
-        "node": _probe_binary(DEFAULT_NODE22_DIR / "node.exe", "node", "--version"),
+        "xelatex": _probe_binary(
+            (tl_bin / f"xelatex{exe_suffix}") if tl_bin else None, "xelatex", "--version"
+        ),
+        "lualatex": _probe_binary(
+            (tl_bin / f"lualatex{exe_suffix}") if tl_bin else None, "lualatex", "--version"
+        ),
+        "latexmk": _probe_binary(
+            (tl_bin / f"latexmk{exe_suffix}") if tl_bin else None, "latexmk", "--version"
+        ),
+        "synctex": _probe_binary(
+            (tl_bin / f"synctex{exe_suffix}") if tl_bin else None, "synctex", "help"
+        ),
+        "node": _probe_binary(
+            (node_dir / f"node{exe_suffix}") if node_dir else None, "node", "--version"
+        ),
         "pandoc": _probe_binary(None, "pandoc", "--version"),
         "git": _probe_binary(None, "git", "--version"),
         "gh": _probe_binary(None, "gh", "--version"),
-        "conda": _probe_binary(Path(r"D:\miniconda3\Scripts\conda.exe"), "conda", "--version"),
+        "conda": _probe_binary(conda_exe, "conda", "--version"),
         "rustc": _probe_binary(None, "rustc", "--version"),
         "cargo": _probe_binary(None, "cargo", "--version"),
     }
 
     gpu = _check_gpu()
     webview2 = _check_webview2()
-    old_assets = _check_old_repo_assets(old_repo)
+    old_assets = _check_old_repo_assets(resolved_old_repo)
     frontend_dist_index = _REPO_ROOT / "frontend" / "dist" / "index.html"
     frontend_info = {
         "dist_exists": frontend_dist_index.is_file(),
@@ -337,6 +568,7 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
         "stress_100p": (_REPO_ROOT / "eval" / "stress_100p.py").is_file(),
         "diagnose_py": (_REPO_ROOT / "scripts" / "diagnose.py").is_file(),
         "diagnose_ps1": (_REPO_ROOT / "scripts" / "run_diagnose.ps1").is_file(),
+        "setup_ps1": (_REPO_ROOT / "scripts" / "setup.ps1").is_file(),
         "package_local_ps1": (_REPO_ROOT / "scripts" / "package_local.ps1").is_file(),
         "readme_md": (_REPO_ROOT / "README.md").is_file(),
     }
@@ -356,7 +588,6 @@ def collect_probe_report(old_repo: Path = DEFAULT_OLD_REPO) -> dict[str, Any]:
     m4_ready = (
         m3_ready
         and m4_pkgs_ok
-        and toolchains["node"]["present"]
         and frontend_info["dist_exists"]
         and frontend_info["launcher_exists"]
     )
@@ -398,7 +629,8 @@ def format_probe_report(report: dict[str, Any]) -> str:
         f"Overall M5    : {'[OK] READY' if report.get('m5_ready') else '[FAIL] NOT READY'}",
         f"Python        : {py_tag} {py['version']} ({py['executable']})",
         (
-            f"  Isolation   : in_expected_env={py['in_expected_env']}, "
+            f"  Isolation   : env_kind={py.get('env_kind', 'unknown')}, "
+            f"in_expected_env={py['in_expected_env']}, "
             f"is_msys2={py['is_msys2']}, is_conda_base={py['is_conda_base']}, "
             f"stdout_encoding={py['stdout_encoding']}"
         ),
@@ -410,11 +642,24 @@ def format_probe_report(report: dict[str, Any]) -> str:
         tag = "[OK]" if info["installed"] else "[FAIL]"
         lines.append(f"  {tag} {name:18s} {info.get('version') or 'missing'}")
 
+    fe = report.get("frontend") or {}
     lines.append("")
-    lines.append("Local Toolchains (reused, never reinstalled):")
+    lines.append("Local Toolchains (auto-discovered, never reinstalled):")
+    optional_tools = {
+        "rustc",
+        "cargo",
+        "pandoc",
+        "gh",
+        "conda",
+        "xelatex",
+        "lualatex",
+        "latexmk",
+        "synctex",
+    }
+    if fe.get("dist_exists"):
+        optional_tools.add("node")
     for name, info in report["toolchains"].items():
-        optional_tool = name in {"rustc", "cargo"}
-        tag = "[OK]" if info["present"] else ("[INFO]" if optional_tool else "[WARN]")
+        tag = "[OK]" if info["present"] else ("[INFO]" if name in optional_tools else "[WARN]")
         detail = f"{info['version']} ({info['path']})" if info["present"] else "not installed"
         lines.append(f"  {tag} {name:10s} {detail}")
 
@@ -425,10 +670,9 @@ def format_probe_report(report: dict[str, Any]) -> str:
     )
     wv = report["webview2"]
     lines.append(
-        f"  {'[OK]' if wv['present'] else '[WARN]'} {'webview2':10s} "
-        f"{wv['version'] if wv['present'] else 'not detected'}"
+        f"  {'[OK]' if wv['present'] else '[INFO]'} {'webview2':10s} "
+        f"{wv['version'] if wv['present'] else 'not detected (browser mode available)'}"
     )
-    fe = report.get("frontend") or {}
     lines.append(
         f"  {'[OK]' if fe.get('dist_exists') else '[WARN]'} {'frontend':10s} "
         f"{fe.get('dist_index') if fe.get('dist_exists') else 'dist not built'}"
@@ -436,17 +680,24 @@ def format_probe_report(report: dict[str, Any]) -> str:
 
     old = report["old_repo_readonly"]
     lines.append("")
-    lines.append(f"Legacy v1 Read-Only Assets ({old['root']}):")
-    for name, info in old["assets"].items():
-        tag = "[OK]" if info["exists"] else "[WARN]"
-        size_bytes = info["size_bytes"]
-        if not info["exists"]:
-            size_str = "missing"
-        elif size_bytes >= 1024 * 1024:
-            size_str = f"{size_bytes / (1024 * 1024):.2f} MB"
-        else:
-            size_str = f"{size_bytes / 1024:.1f} KB"
-        lines.append(f"  {tag} {name:30s} {size_str}")
+    if old.get("root_exists"):
+        lines.append(f"Legacy v1 Read-Only Assets (optional, {old['root']}):")
+        for name, info in old["assets"].items():
+            tag = "[OK]" if info["exists"] else "[INFO]"
+            size_bytes = info["size_bytes"]
+            if not info["exists"]:
+                size_str = "optional (not present)"
+            elif size_bytes >= 1024 * 1024:
+                size_str = f"{size_bytes / (1024 * 1024):.2f} MB"
+            else:
+                size_str = f"{size_bytes / 1024:.1f} KB"
+            lines.append(f"  {tag} {name:30s} {size_str}")
+    else:
+        lines.append("Legacy v1 Read-Only Assets (optional):")
+        lines.append(
+            "  [INFO] optional (legacy v1 repo not present; built-in CS glossary, "
+            "Windows static fonts & geometric layout active)"
+        )
 
     return "\n".join(lines)
 
@@ -457,7 +708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--strict",
         action="store_true",
-        help="Exit non-zero if Python isolation, SQLite FTS5, or M0 packages fail.",
+        help="Exit non-zero if Python isolation, SQLite FTS5, or M0-M5 readiness fails.",
     )
     args = ap.parse_args(argv)
 

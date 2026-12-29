@@ -1,15 +1,17 @@
-"""One-click comprehensive diagnostics for PaperTranslator v2 (Windows GBK-safe).
+"""One-click comprehensive diagnostics for PaperTranslator v2 (Windows GBK-safe & portable).
 
 Audits:
-1. Python environment isolation (`paper-workbench`, Python 3.11, rejects MSYS2/Conda base)
+1. Python environment isolation (project `.venv` or Conda `paper-workbench`, Python 3.11+,
+   strictly rejecting MSYS2 / Conda base / system Python)
 2. SQLite FTS5 + WAL read/write/checkpoint self-test
 3. All M0-M5 Python dependencies and internal modules (including VLM & Reflow)
-4. TeX Live 2026 (`xelatex`, `lualatex`, `latexmk`, `synctex`) + key LaTeX macro packages
-5. Node 22 + local `frontend/node_modules` + built `frontend/dist/index.html`
+4. TeX Live (`xelatex`, `lualatex`, `latexmk`, `synctex`) + key LaTeX macro packages
+   (reported as optional `[INFO]` if absent; required only for Track A LaTeX compilation)
+5. Frontend bundle (`frontend/dist/index.html`) + optional Node.js (only needed for source builds)
 6. Desktop WebView2 runtime + `pywebview`
 7. GPU (`nvidia-smi`) & ONNX Runtime execution providers
 8. Multi-script static fonts (zero-tofu probe across ZH/JA/KO/Latin/Cyrillic/Greek/Math)
-9. Legacy v1 read-only assets (benchmarks, YOLO model, Noto fonts, glossary)
+9. Optional legacy v1 read-only assets & bundled built-in CS starter glossary
 10. Disk space on workspace & temp drives
 11. Live `127.0.0.1` loopback port-binding & security middleware self-test (Host/Origin/Token)
 """
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -36,9 +39,6 @@ for p in (str(_REPO_ROOT), str(_BACKEND_DIR)):
 
 from eval.console import safe_print  # noqa: E402
 from scripts.probe_env import (  # noqa: E402
-    DEFAULT_NODE22_DIR,
-    DEFAULT_OLD_REPO,
-    DEFAULT_TEXLIVE_BIN,
     _check_gpu,
     _check_old_repo_assets,
     _check_packages,
@@ -46,6 +46,9 @@ from scripts.probe_env import (  # noqa: E402
     _check_sqlite_fts5,
     _check_webview2,
     _probe_binary,
+    discover_legacy_repo,
+    discover_node_dir,
+    discover_texlive_bin,
 )
 
 KEY_TEX_MACROS = (
@@ -56,6 +59,8 @@ KEY_TEX_MACROS = (
     "amsmath.sty",
     "hyperref.sty",
 )
+
+DEV_ONLY_PACKAGES: frozenset[str] = frozenset({"pytest", "pytest-asyncio", "ruff"})
 
 MULTISCRIPT_PROBES: dict[str, tuple[str, str]] = {
     "zh": ("zh", "深度学习与学术论文翻译"),
@@ -97,19 +102,55 @@ def _check_sqlite_wal_and_fts5() -> dict[str, Any]:
         "remediation": (
             ""
             if ok
-            else "Ensure SQLite in paper-workbench has FTS5 enabled and temp directory is writable."
+            else "Ensure SQLite in the isolated Python environment has FTS5 enabled "
+            "and temp directory is writable."
         ),
     }
 
 
 def _check_tex_macros() -> dict[str, Any]:
-    xelatex = _probe_binary(DEFAULT_TEXLIVE_BIN / "xelatex.exe", "xelatex", "--version")
-    lualatex = _probe_binary(DEFAULT_TEXLIVE_BIN / "lualatex.exe", "lualatex", "--version")
-    latexmk = _probe_binary(DEFAULT_TEXLIVE_BIN / "latexmk.exe", "latexmk", "--version")
-    synctex = _probe_binary(DEFAULT_TEXLIVE_BIN / "synctex.exe", "synctex", "help")
+    tl_bin = discover_texlive_bin()
+    exe_suffix = ".exe" if os.name == "nt" else ""
 
-    kpse = DEFAULT_TEXLIVE_BIN / "kpsewhich.exe"
-    kpse_cmd = str(kpse) if kpse.is_file() else shutil.which("kpsewhich")
+    xelatex = _probe_binary(
+        (tl_bin / f"xelatex{exe_suffix}") if tl_bin else None, "xelatex", "--version"
+    )
+    lualatex = _probe_binary(
+        (tl_bin / f"lualatex{exe_suffix}") if tl_bin else None, "lualatex", "--version"
+    )
+    latexmk = _probe_binary(
+        (tl_bin / f"latexmk{exe_suffix}") if tl_bin else None, "latexmk", "--version"
+    )
+    synctex = _probe_binary(
+        (tl_bin / f"synctex{exe_suffix}") if tl_bin else None, "synctex", "help"
+    )
+
+    any_tex_binary = any(
+        t["present"] for t in (xelatex, lualatex, latexmk, synctex)
+    )
+    if not any_tex_binary:
+        return {
+            "id": "texlive_2026",
+            "status": "info",
+            "summary": (
+                "not installed (optional: required only for Track A arXiv/LaTeX compilation; "
+                "Track B PDF & Track C formats work without TeX Live)"
+            ),
+            "detail": {
+                "optional": True,
+                "bin_dir": None,
+                "xelatex": xelatex,
+                "lualatex": lualatex,
+                "latexmk": latexmk,
+                "synctex": synctex,
+                "macros": dict.fromkeys(KEY_TEX_MACROS, None),
+                "missing_macros": list(KEY_TEX_MACROS),
+            },
+            "remediation": "",
+        }
+
+    kpse = (tl_bin / f"kpsewhich{exe_suffix}") if tl_bin else None
+    kpse_cmd = str(kpse) if (kpse is not None and kpse.is_file()) else shutil.which("kpsewhich")
     found_macros: dict[str, str | None] = {}
     if kpse_cmd:
         try:
@@ -139,7 +180,7 @@ def _check_tex_macros() -> dict[str, Any]:
         and (xelatex["present"] or lualatex["present"])
         and synctex["present"]
     )
-    status = "ok" if (core_ok and not missing_macros) else ("warn" if core_ok else "fail")
+    status = "ok" if (core_ok and not missing_macros) else "warn"
     return {
         "id": "texlive_2026",
         "status": status,
@@ -149,6 +190,8 @@ def _check_tex_macros() -> dict[str, Any]:
             f"macros={len(KEY_TEX_MACROS) - len(missing_macros)}/{len(KEY_TEX_MACROS)}"
         ),
         "detail": {
+            "optional": True,
+            "bin_dir": str(tl_bin) if tl_bin else None,
             "xelatex": xelatex,
             "lualatex": lualatex,
             "latexmk": latexmk,
@@ -159,28 +202,55 @@ def _check_tex_macros() -> dict[str, Any]:
         "remediation": (
             ""
             if status == "ok"
-            else "Verify TeX Live 2026 is present at C:\\Users\\test\\texlive\\2026\\bin\\windows "
-            "and missing macros are installed."
+            else "TeX Live is partially installed. Install missing tools/macros "
+            "(xelatex, latexmk, synctex, ctex, xeCJK, fontspec) or set "
+            "PAPER_TRANSLATOR_TEXLIVE_BIN if you need Track A LaTeX compilation."
         ),
     }
 
 
 def _check_frontend_node() -> dict[str, Any]:
-    node = _probe_binary(DEFAULT_NODE22_DIR / "node.exe", "node", "--version")
-    npm_path = DEFAULT_NODE22_DIR / "npm.cmd"
-    npm_present = npm_path.is_file() or bool(shutil.which("npm"))
+    node_dir = discover_node_dir()
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    node = _probe_binary(
+        (node_dir / f"node{exe_suffix}") if node_dir else None, "node", "--version"
+    )
+    npm_name = "npm.cmd" if os.name == "nt" else "npm"
+    npm_path = (node_dir / npm_name) if node_dir else None
+    npm_present = bool((npm_path is not None and npm_path.is_file()) or shutil.which(npm_name))
     node_modules_ok = (_REPO_ROOT / "frontend" / "node_modules").is_dir()
     dist_index = _REPO_ROOT / "frontend" / "dist" / "index.html"
     dist_ok = dist_index.is_file()
 
-    ok = node["present"] and npm_present and dist_ok
+    if dist_ok and node["present"] and npm_present:
+        status = "ok"
+        summary = (
+            f"node={node['version']}, npm={npm_present}, "
+            f"node_modules={node_modules_ok}, dist_built=True"
+        )
+        remediation = ""
+    elif dist_ok:
+        status = "ok"
+        summary = (
+            "dist_built=True (prebuilt frontend ready; "
+            "Node.js only needed when rebuilding frontend from source)"
+        )
+        remediation = ""
+    else:
+        status = "fail"
+        summary = (
+            f"node={node['version'] or 'missing'}, npm={npm_present}, "
+            f"node_modules={node_modules_ok}, dist_built=False"
+        )
+        remediation = (
+            "Run .\\scripts\\build_frontend.ps1 (requires Node.js 18+) "
+            "or download a Release zip with prebuilt frontend/dist."
+        )
+
     return {
         "id": "frontend_node22",
-        "status": "ok" if ok else "fail",
-        "summary": (
-            f"node={node['version'] or 'missing'}, npm={npm_present}, "
-            f"node_modules={node_modules_ok}, dist_built={dist_ok}"
-        ),
+        "status": status,
+        "summary": summary,
         "detail": {
             "node": node,
             "npm_present": npm_present,
@@ -188,11 +258,7 @@ def _check_frontend_node() -> dict[str, Any]:
             "dist_index": str(dist_index),
             "dist_exists": dist_ok,
         },
-        "remediation": (
-            ""
-            if ok
-            else "Run .\\scripts\\build_frontend.ps1 using local Node 22 to build frontend/dist."
-        ),
+        "remediation": remediation,
     }
 
 
@@ -215,7 +281,7 @@ def _check_desktop_webview() -> dict[str, Any]:
         "remediation": (
             ""
             if status == "ok"
-            else "Install pywebview in paper-workbench or launch via "
+            else "Run .\\scripts\\setup.ps1 to install pywebview, or launch via "
             ".\\scripts\\run_workbench.ps1 --browser."
         ),
     }
@@ -241,7 +307,7 @@ def _check_gpu_onnx() -> dict[str, Any]:
         "remediation": (
             ""
             if status == "ok"
-            else "Reinstall onnxruntime inside paper-workbench conda environment."
+            else "Run .\\scripts\\setup.ps1 to reinstall onnxruntime inside the isolated env."
         ),
     }
 
@@ -274,7 +340,7 @@ def _check_multiscript_fonts() -> dict[str, Any]:
                 ""
                 if ok
                 else f"Missing glyph coverage in scripts: {sorted(tofu_by_script)}. "
-                "Verify Windows fonts & legacy Noto CJK static fonts."
+                "Verify Windows system static fonts or optional data/fonts/."
             ),
         }
     except Exception as exc:
@@ -307,6 +373,49 @@ def _check_disk_space() -> dict[str, Any]:
         "remediation": (
             "" if st == "ok" else "Free disk space (>= 2 GB recommended for PDF/TeX temp builds)."
         ),
+    }
+
+
+def _check_legacy_and_builtin_assets() -> dict[str, Any]:
+    from app.config import BUILTIN_CS_GLOSSARY_CSV
+
+    legacy_root = discover_legacy_repo()
+    old = _check_old_repo_assets(legacy_root)
+    builtin_csv_ok = BUILTIN_CS_GLOSSARY_CSV.is_file()
+    missing_assets = [k for k, v in old["assets"].items() if not v["exists"]]
+
+    if old["root_exists"] and not missing_assets:
+        status = "ok"
+        summary = (
+            f"{len(old['assets'])}/{len(old['assets'])} "
+            f"read-only legacy assets available (builtin_glossary={builtin_csv_ok})"
+        )
+    elif old["root_exists"]:
+        status = "info"
+        summary = (
+            f"optional ({len(old['assets']) - len(missing_assets)}/{len(old['assets'])} "
+            f"legacy assets found; builtin_glossary={builtin_csv_ok})"
+        )
+    else:
+        status = "info"
+        summary = (
+            "optional (legacy v1 repo not present; built-in CS glossary, "
+            "Windows static fonts & geometric layout active)"
+        )
+
+    return {
+        "id": "legacy_assets_readonly",
+        "status": status,
+        "summary": summary,
+        "detail": {
+            "optional": True,
+            "root": old["root"],
+            "root_exists": old["root_exists"],
+            "missing": missing_assets,
+            "builtin_glossary_exists": builtin_csv_ok,
+            "builtin_glossary_path": str(BUILTIN_CS_GLOSSARY_CSV),
+        },
+        "remediation": "",
     }
 
 
@@ -407,7 +516,7 @@ def collect_diagnostics(*, skip_live_test: bool = False) -> dict[str, Any]:
                 ""
                 if py["ok"]
                 else "Always run via .\\scripts\\run_python.ps1 "
-                "(Conda env paper-workbench)."
+                "(run .\\scripts\\setup.ps1 to create .venv or Conda env 'paper-workbench')."
             ),
         }
     )
@@ -423,25 +532,36 @@ def collect_diagnostics(*, skip_live_test: bool = False) -> dict[str, Any]:
             pkgs[extra_mod] = {"installed": True, "version": "ok"}
         except Exception as exc:
             pkgs[extra_mod] = {"installed": False, "version": None, "error": str(exc)}
-    missing_pkgs = [k for k, v in pkgs.items() if not v["installed"]]
+    missing_all = [k for k, v in pkgs.items() if not v["installed"]]
+    missing_core = [k for k in missing_all if k not in DEV_ONLY_PACKAGES]
+    missing_dev = [k for k in missing_all if k in DEV_ONLY_PACKAGES]
+    pkg_summary = f"{len(pkgs) - len(missing_all)}/{len(pkgs)} packages/modules ready"
+    if not missing_core and missing_dev:
+        pkg_summary += f" (optional dev tools not installed: {', '.join(missing_dev)})"
     checks.append(
         {
             "id": "python_packages",
-            "status": "ok" if not missing_pkgs else "fail",
-            "summary": f"{len(pkgs) - len(missing_pkgs)}/{len(pkgs)} packages/modules ready",
-            "detail": {"missing": missing_pkgs, "total": len(pkgs)},
+            "status": "ok" if not missing_core else "fail",
+            "summary": pkg_summary,
+            "detail": {
+                "missing": missing_all,
+                "missing_core": missing_core,
+                "missing_dev": missing_dev,
+                "total": len(pkgs),
+            },
             "remediation": (
                 ""
-                if not missing_pkgs
-                else f"Install missing packages into paper-workbench: {', '.join(missing_pkgs)}"
+                if not missing_core
+                else f"Run .\\scripts\\setup.ps1 to install missing packages: "
+                f"{', '.join(missing_core)}"
             ),
         }
     )
 
-    # 4. TeX Live 2026 + key macros
+    # 4. TeX Live + key macros (optional for Track B / Track C)
     checks.append(_check_tex_macros())
 
-    # 5. Node 22 + Frontend build
+    # 5. Frontend bundle + optional Node.js
     checks.append(_check_frontend_node())
 
     # 6. WebView2 + pywebview
@@ -453,25 +573,8 @@ def collect_diagnostics(*, skip_live_test: bool = False) -> dict[str, Any]:
     # 8. Multi-script fonts (zero tofu)
     checks.append(_check_multiscript_fonts())
 
-    # 9. Legacy read-only assets
-    old = _check_old_repo_assets(DEFAULT_OLD_REPO)
-    missing_assets = [k for k, v in old["assets"].items() if not v["exists"]]
-    checks.append(
-        {
-            "id": "legacy_assets_readonly",
-            "status": "ok" if not missing_assets else "warn",
-            "summary": (
-                f"{len(old['assets']) - len(missing_assets)}/{len(old['assets'])} "
-                "read-only legacy assets available"
-            ),
-            "detail": {"root": old["root"], "missing": missing_assets},
-            "remediation": (
-                ""
-                if not missing_assets
-                else f"Optional legacy assets missing in {old['root']}: {', '.join(missing_assets)}"
-            ),
-        }
-    )
+    # 9. Optional legacy v1 read-only assets + built-in starter glossary
+    checks.append(_check_legacy_and_builtin_assets())
 
     # 10. Disk space
     checks.append(_check_disk_space())

@@ -14,6 +14,7 @@ Guards v1 regressions:
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from collections import Counter
@@ -25,14 +26,25 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
+from app.config import discover_legacy_repo_root
 from app.ir.models import BBox
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 MODEL_FILENAME = "doclayout_yolo_docstructbench_imgsz1024.onnx"
 DEFAULT_LOCAL_MODEL_PATH = _REPO_ROOT / "data" / "models" / MODEL_FILENAME
-DEFAULT_LEGACY_MODEL_PATH = (
-    Path(r"C:\Users\test\Desktop\create\Translation\app\data\models") / MODEL_FILENAME
-)
+
+
+def discover_legacy_model_path() -> Path | None:
+    """Locate optional read-only legacy DocLayout-YOLO ONNX weights, or None if absent."""
+    legacy_root = discover_legacy_repo_root()
+    if legacy_root is not None:
+        cand = legacy_root / "app" / "data" / "models" / MODEL_FILENAME
+        if cand.is_file():
+            return cand
+    return None
+
+
+DEFAULT_LEGACY_MODEL_PATH: Path | None = discover_legacy_model_path()
 
 DOCSTRUCT_CLASSES: dict[int, str] = {
     0: "title",
@@ -171,11 +183,17 @@ class OCRLineResult:
 
 
 def resolve_yolo_model_path(explicit: str | Path | None = None) -> Path | None:
-    """Locate DocLayout-YOLO ONNX model without modifying legacy read-only assets."""
+    """Locate optional DocLayout-YOLO ONNX weights without modifying read-only legacy assets."""
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
-    candidates.extend([DEFAULT_LOCAL_MODEL_PATH, DEFAULT_LEGACY_MODEL_PATH])
+    env_model = (os.environ.get("PAPER_TRANSLATOR_YOLO_MODEL") or "").strip()
+    if env_model:
+        candidates.append(Path(env_model))
+    candidates.append(DEFAULT_LOCAL_MODEL_PATH)
+    legacy = discover_legacy_model_path()
+    if legacy is not None:
+        candidates.append(legacy)
     for cand in candidates:
         if cand.is_file():
             return cand

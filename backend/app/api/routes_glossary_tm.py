@@ -29,6 +29,7 @@ from app.api.schemas import (
     GlossaryUpsertRequest,
 )
 from app.api.security import require_auth, require_read_auth
+from app.config import BUILTIN_CS_GLOSSARY_CSV, DEFAULT_LEGACY_GLOSSARY_CSV
 from app.db.database import utc_now_iso
 from app.languages import normalize_lang_code
 from app.services.workbench import WorkbenchService
@@ -238,11 +239,25 @@ async def import_legacy_cs_glossary(
     _token: str = Depends(require_auth),
     wb: WorkbenchService = Depends(get_workbench),
 ) -> dict[str, Any]:
-    """Import deduplicated legacy v1 `cs_terms.csv` strictly read-only (#18)."""
+    """Import starter CS glossary (legacy v1 `cs_terms.csv` if present, else bundled seed CSV)."""
     cfg = wb.load_effective_config()
+    if body.use_builtin:
+        candidate_csv: str | Path = BUILTIN_CS_GLOSSARY_CSV
+    elif not cfg.legacy_glossary_csv.strip():
+        candidate_csv = BUILTIN_CS_GLOSSARY_CSV
+    else:
+        configured = Path(cfg.legacy_glossary_csv)
+        if (
+            not configured.is_file()
+            and configured == DEFAULT_LEGACY_GLOSSARY_CSV
+            and BUILTIN_CS_GLOSSARY_CSV.is_file()
+        ):
+            candidate_csv = BUILTIN_CS_GLOSSARY_CSV
+        else:
+            candidate_csv = configured
     try:
         safe_csv = wb.path_whitelist.require_readable(
-            cfg.legacy_glossary_csv, allowed_extensions=frozenset({".csv"})
+            candidate_csv, allowed_extensions=frozenset({".csv"})
         )
         report = await asyncio.to_thread(
             wb.glossary_store.import_csv_readonly,

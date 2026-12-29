@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import shutil
 import tarfile
 import time
 import unicodedata
@@ -34,7 +33,7 @@ import pymupdf
 import pytest
 
 from app.brain.client import MockLLMClient
-from app.config import DEFAULT_LEGACY_GLOSSARY_CSV
+from app.config import BUILTIN_CS_GLOSSARY_CSV, DEFAULT_LEGACY_GLOSSARY_CSV
 from app.db.ledger import TokenLedgerStore
 from app.main import create_app
 from desktop.launcher import LocalServerRunner
@@ -416,9 +415,10 @@ async def test_e2e_pdf_glossary_review_partial_writeback_retranslate_export(
 
 @pytest.mark.asyncio
 async def test_e2e_arxiv_latex_compile_synctex_and_edit_recompile(tmp_path: Path) -> None:
-    texlive_lmk = Path(r"C:\Users\test\texlive\2026\bin\windows\latexmk.exe")
-    if not (shutil.which("latexmk") or texlive_lmk.is_file()):
-        pytest.skip("TeX Live latexmk not available")
+    from app.tracks.latex import discover_texlive_toolchain
+
+    if not discover_texlive_toolchain().available:
+        pytest.skip("TeX Live toolchain not available")
 
     # Build a synthetic arXiv tar.gz source archive served over httpx.MockTransport
     tex_src = r"""\documentclass{article}
@@ -602,7 +602,7 @@ async def test_e2e_track_c_markdown_glossary_csv_tm_search_and_cancel(tmp_path: 
         assert "attention mechanism" in r_exp.text
         assert "缩放定律" in r_exp.text
 
-        # 4. Read-only legacy v1 cs_terms.csv import deduplicates throughput cleanly
+        # 4. Read-only legacy v1 cs_terms.csv (or bundled seed CSV) import works cleanly
         if DEFAULT_LEGACY_GLOSSARY_CSV.is_file():
             r_leg = await client.post(
                 "/api/glossary/import-legacy",
@@ -610,8 +610,16 @@ async def test_e2e_track_c_markdown_glossary_csv_tm_search_and_cancel(tmp_path: 
                 headers=AUTH_HEADERS,
             )
             assert r_leg.status_code == 200
-            assert r_leg.json()["report"]["unique_terms"] >= 150
-            assert r_leg.json()["report"]["skipped_duplicates"] >= 1
+            leg_rep = r_leg.json()["report"]
+            assert leg_rep["unique_terms"] >= 150
+            is_builtin_seed = (
+                DEFAULT_LEGACY_GLOSSARY_CSV.resolve() == BUILTIN_CS_GLOSSARY_CSV.resolve()
+            )
+            if is_builtin_seed:
+                assert leg_rep["unique_terms"] == 183
+                assert leg_rep["skipped_duplicates"] == 0
+            else:
+                assert leg_rep["skipped_duplicates"] >= 1
 
         # 5. EventBus SSE subscription emits connected + replay frames cleanly
         gen = app.state.event_bus.subscribe(job_id=job_id, replay_recent=True)

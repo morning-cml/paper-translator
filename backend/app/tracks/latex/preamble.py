@@ -32,8 +32,100 @@ from app.languages import normalize_lang_code
 
 from .loader import strip_latex_comments
 
-DEFAULT_TEXLIVE_BIN = Path(r"C:\Users\test\texlive\2026\bin\windows")
-WINDOWS_FONTS_DIR = Path(r"C:\Windows\Fonts")
+
+def discover_texlive_bin_dirs(explicit: str | Path | None = None) -> list[Path]:
+    """Auto-discover candidate TeX Live / MiKTeX binary directories across Windows & POSIX.
+
+    Order:
+    1. Explicit caller path
+    2. `PAPER_TRANSLATOR_TEXLIVE_BIN` / `TEXLIVE_BIN` environment variables
+    3. Directories containing `xelatex` / `latexmk` / `lualatex` / `kpsewhich` on PATH
+    4. Standard TeX Live (`~/texlive/<year>/bin/windows`, `C:/texlive/<year>/bin/windows`, ...)
+       and MiKTeX installation directories (newest year first)
+    """
+    seen: set[str] = set()
+    dirs: list[Path] = []
+
+    def _add(p: Path | None) -> None:
+        if p is None:
+            return
+        try:
+            if not p.is_dir():
+                return
+            key = os.path.normcase(str(p.resolve()))
+        except OSError:
+            return
+        if key not in seen:
+            seen.add(key)
+            dirs.append(p)
+
+    if explicit is not None:
+        _add(Path(explicit))
+
+    for env_key in ("PAPER_TRANSLATOR_TEXLIVE_BIN", "TEXLIVE_BIN"):
+        raw = (os.environ.get(env_key) or "").strip()
+        if raw:
+            _add(Path(raw))
+
+    for tool in ("xelatex", "latexmk", "lualatex", "kpsewhich"):
+        found = shutil.which(tool)
+        if found:
+            _add(Path(found).parent)
+
+    if os.name == "nt":
+        tl_roots = [Path.home() / "texlive", Path(r"C:\texlive"), Path(r"D:\texlive")]
+        for root in tl_roots:
+            if not root.is_dir():
+                continue
+            try:
+                year_dirs = sorted(
+                    (p for p in root.iterdir() if p.is_dir()),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for yd in year_dirs:
+                for sub in ("windows", "win32"):
+                    _add(yd / "bin" / sub)
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        prog_files = (os.environ.get("PROGRAMFILES") or r"C:\Program Files").strip()
+        if local_app:
+            _add(Path(local_app) / "Programs" / "MiKTeX" / "miktex" / "bin" / "x64")
+        if prog_files:
+            _add(Path(prog_files) / "MiKTeX" / "miktex" / "bin" / "x64")
+    else:
+        for root in (Path.home() / "texlive", Path("/usr/local/texlive")):
+            if not root.is_dir():
+                continue
+            try:
+                year_dirs = sorted(
+                    (p for p in root.iterdir() if p.is_dir()),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for yd in year_dirs:
+                bin_parent = yd / "bin"
+                if bin_parent.is_dir():
+                    try:
+                        for sub in sorted(bin_parent.iterdir()):
+                            _add(sub)
+                    except OSError:
+                        continue
+
+    return dirs
+
+
+def discover_texlive_bin(explicit: str | Path | None = None) -> Path | None:
+    """Return the highest-priority discovered TeX Live binary directory, or None."""
+    dirs = discover_texlive_bin_dirs(explicit)
+    return dirs[0] if dirs else None
+
+
+DEFAULT_TEXLIVE_BIN: Path | None = discover_texlive_bin()
+WINDOWS_FONTS_DIR = Path(os.environ.get("WINDIR") or r"C:\Windows") / "Fonts"
 
 _BEGIN_DOC_RE = re.compile(r"\\begin\s*\{\s*document\s*\}")
 _DOC_CLASS_RE = re.compile(r"\\documentclass(?:\s*\[([^\]]*)\])?\s*\{([^}]+)\}", re.DOTALL)
@@ -125,9 +217,12 @@ class PreambleInjectionResult(BaseModel):
 
 
 def _find_kpsewhich() -> str | None:
-    candidate = DEFAULT_TEXLIVE_BIN / "kpsewhich.exe"
-    if candidate.is_file():
-        return str(candidate)
+    exe_names = ("kpsewhich.exe", "kpsewhich") if os.name == "nt" else ("kpsewhich",)
+    for base in discover_texlive_bin_dirs():
+        for nm in exe_names:
+            candidate = base / nm
+            if candidate.is_file():
+                return str(candidate)
     return shutil.which("kpsewhich")
 
 

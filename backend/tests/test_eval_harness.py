@@ -479,9 +479,21 @@ def test_dead_named_link_caught_and_standard_named_action_allowed(tmp_path: Path
 
 def test_clean_zh_to_en_does_not_false_positive_and_3x_leak_is_caught(tmp_path: Path) -> None:
     """Char-ratio check avoids zh->en word-count false positives while catching XObject leaks."""
-    font_path = Path(r"C:\Users\test\Desktop\create\Translation\app\fonts\NotoSerifSC-Regular.ttf")
-    if not font_path.is_file():
-        pytest.skip("Legacy NotoSerifSC font not available on this host")
+    from app.tracks.pdf.fonts import WINDOWS_FONT_DIR, discover_legacy_font_dir
+
+    legacy_dir = discover_legacy_font_dir()
+    font_candidates = [
+        *(
+            [legacy_dir / "NotoSerifSC-Regular.ttf"]
+            if legacy_dir is not None
+            else []
+        ),
+        WINDOWS_FONT_DIR / "simhei.ttf",
+        WINDOWS_FONT_DIR / "simkai.ttf",
+    ]
+    font_path = next((p for p in font_candidates if p.is_file()), None)
+    if font_path is None:
+        pytest.skip("No static Chinese TTF font available on this host")
 
     zh_pdf = tmp_path / "src_zh.pdf"
     en_pdf = tmp_path / "out_en.pdf"

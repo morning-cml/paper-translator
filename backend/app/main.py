@@ -34,14 +34,18 @@ from app.api.security import (
     SecurityConfig,
     generate_startup_token,
 )
-from app.config import DEFAULT_LEGACY_GLOSSARY_CSV
+from app.config import (
+    BUILTIN_CS_GLOSSARY_CSV,
+    DEFAULT_LEGACY_GLOSSARY_CSV,
+    resolve_default_glossary_csv,
+)
 from app.db.database import WorkbenchDB
 from app.services.events import EventBus
 from app.services.workbench import LLMClientFactory, WorkbenchService
 from app.services.workspace import WorkbenchWorkspace
 from app.tracks.pdf.fonts import FontFallbackEngine
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "2.0.0"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FRONTEND_DIST = _REPO_ROOT / "frontend" / "dist"
 
@@ -79,8 +83,17 @@ def create_app(
     db = WorkbenchDB(resolved_db_path)
 
     exact_readonly: list[Path] = []
-    if DEFAULT_LEGACY_GLOSSARY_CSV.is_file():
-        exact_readonly.append(DEFAULT_LEGACY_GLOSSARY_CSV)
+    seen_readonly: set[Path] = set()
+    for candidate_csv in (
+        BUILTIN_CS_GLOSSARY_CSV,
+        resolve_default_glossary_csv(),
+        DEFAULT_LEGACY_GLOSSARY_CSV,
+    ):
+        if candidate_csv.is_file():
+            resolved_csv = candidate_csv.resolve()
+            if resolved_csv not in seen_readonly:
+                seen_readonly.add(resolved_csv)
+                exact_readonly.append(resolved_csv)
 
     whitelist = PathWhitelist(
         read_roots=[workspace.uploads_dir, *extra_allowed_read_roots],

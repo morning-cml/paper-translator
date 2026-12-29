@@ -1,7 +1,7 @@
-# Run the golden evaluation harness strictly inside `paper-workbench`.
+# Run the golden evaluation harness inside the isolated `.venv` or `paper-workbench` environment.
 # If no arguments are supplied, runs the M0 baseline against benchmarks/manifest.json.
 $ErrorActionPreference = "Stop"
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $Launcher = Join-Path $PSScriptRoot "run_python.ps1"
 if ($args.Count -eq 0) {
     $Manifest = Join-Path $RepoRoot "benchmarks\manifest.json"

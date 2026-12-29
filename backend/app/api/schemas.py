@@ -100,6 +100,7 @@ class GlossaryLegacyImportRequest(BaseModel):
     source_lang: str = "en"
     target_lang: str = "zh"
     domain: str = "computer_science"
+    use_builtin: bool = False
 
 
 class ConfigUpdateRequest(BaseModel):

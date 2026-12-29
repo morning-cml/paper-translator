@@ -16,7 +16,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $Timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
 
 if (-not $OutputDir) {
@@ -31,7 +31,7 @@ if (-not $OutputDir) {
 
 $FrontendDistIndex = Join-Path $RepoRoot "frontend\dist\index.html"
 if ($BuildFrontend -or -not (Test-Path -LiteralPath $FrontendDistIndex)) {
-    Write-Host "[INFO] Building frontend production bundle via local Node 22..."
+    Write-Host "[INFO] Building frontend production bundle via build_frontend.ps1..."
     & (Join-Path $PSScriptRoot "build_frontend.ps1")
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine("[FAIL] Frontend build failed with exit code $LASTEXITCODE")
@@ -143,6 +143,57 @@ Copy-CleanTree "scripts" "scripts"
 Copy-CleanTree "benchmarks\manifest.json" "benchmarks\manifest.json"
 Copy-CleanTree "benchmarks\baselines" "benchmarks\baselines"
 
+# Generate turnkey Release Quickstart guide (prebuilt frontend/dist: zero Node.js needed)
+# Strictly single-quoted here-string so backticks are preserved verbatim (no `f/`b escapes!)
+$QuickstartPath = Join-Path $BundleDir "RELEASE_QUICKSTART.txt"
+$QuickstartText = @'
+PaperTranslator v2 - Windows Release Quickstart
+================================================
+
+This release bundle already includes the prebuilt frontend (`frontend/dist/`).
+You do NOT need Node.js to install or run PaperTranslator v2.
+
+Prerequisites:
+- Required : Windows 10/11 + Python 3.11+ (or Miniconda / Anaconda)
+- Optional : TeX Live 2026 (only for Track A arXiv/LaTeX source recompilation;
+             Track B PDF and Track C DOCX/PPTX/EPUB/Markdown/HTML/SRT work without TeX Live)
+- Optional : Microsoft Edge WebView2 Runtime (preinstalled on most Windows 10/11 PCs;
+             if absent, launch with `.\scripts\run_workbench.ps1 --browser`)
+
+3-Step Installation & Launch (PowerShell):
+
+  1. Unzip this archive to any local directory (for example, D:\PaperTranslator-v2)
+     and open PowerShell inside that folder.
+
+  2. Run one-click setup (creates an isolated `.venv` or Conda `paper-workbench` env,
+     never modifying your system Python or Conda base):
+
+       .\scripts\setup.ps1
+
+     (Tip: If Windows blocks script execution, run:
+       powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+      To force a local `.venv` without Conda, pass `-UseVenv`.)
+
+  3. Launch the interactive desktop workbench:
+
+       .\scripts\run_workbench.ps1
+
+     Other useful commands:
+       .\scripts\run_workbench.ps1 --browser   # Open in your default web browser
+       .\scripts\run_diagnose.ps1              # Run full environment & security diagnostics
+
+Configuration:
+- Set your LLM API key directly in the Workbench Settings modal, or via environment
+  variables (e.g. DEEPSEEK_API_KEY / OPENAI_API_KEY / PAPER_TRANSLATOR_API_KEY).
+- Built-in CS starter glossary (`backend/app/db/seed_cs_terms.csv`) is bundled and
+  can be imported with one click inside the Glossary & TM drawer.
+'@
+if ($QuickstartText -match '[\x00-\x08\x0b\x0c\x0e-\x1f]') {
+    [Console]::Error.WriteLine("[FAIL] RELEASE_QUICKSTART.txt contains unexpected control characters.")
+    exit 3
+}
+[System.IO.File]::WriteAllText($QuickstartPath, ($QuickstartText.TrimEnd() + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
 # Verify zero forbidden paths or secret files leaked into the bundle
 $BundleFull = (Resolve-Path -LiteralPath $BundleDir).Path
 $AllBundled = Get-ChildItem -LiteralPath $BundleFull -Recurse -File -Force
@@ -166,15 +217,19 @@ if ($ForbiddenHits.Count -gt 0) {
     exit 3
 }
 
-# Compute git metadata (best-effort)
+# Compute git metadata (best-effort; scope ErrorActionPreference for PS 5.1 stderr safety)
 $GitSha = "unknown"
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 try {
     $ShaOut = & git -C $RepoRoot rev-parse --short HEAD 2>$null
     if ($LASTEXITCODE -eq 0 -and $ShaOut) {
-        $GitSha = ($ShaOut | Select-Object -First 1).Trim()
+        $GitSha = ($ShaOut | Select-Object -First 1).ToString().Trim()
     }
 } catch {
     $GitSha = "unknown"
+} finally {
+    $ErrorActionPreference = $PrevEap
 }
 
 # Build manifest with SHA-256 checksums
@@ -208,11 +263,16 @@ Move-Item -LiteralPath $ManifestPart -Destination $ManifestPath -Force
 # Validate required core entries in manifest
 $RequiredRel = @(
     "README.md",
+    "RELEASE_QUICKSTART.txt",
+    "backend/pyproject.toml",
     "backend/app/main.py",
+    "backend/app/db/seed_cs_terms.csv",
     "backend/app/tracks/pdf/vlm.py",
     "backend/app/tracks/pdf/reflow.py",
     "desktop/launcher.py",
     "frontend/dist/index.html",
+    "scripts/setup.ps1",
+    "scripts/run_python.ps1",
     "scripts/diagnose.py",
     "scripts/run_workbench.ps1"
 )
@@ -237,7 +297,12 @@ if ($Zip) {
     if (Test-Path -LiteralPath $ZipPath) {
         Remove-Item -LiteralPath $ZipPath -Force
     }
-    Compress-Archive -Path (Join-Path $BundleFull "*") -DestinationPath $ZipPath -Force
+    Push-Location -LiteralPath $BundleFull
+    try {
+        Compress-Archive -Path "*" -DestinationPath $ZipPath -Force
+    } finally {
+        Pop-Location
+    }
     Write-Host "[OK] Created zip archive: $ZipPath"
 }
 
