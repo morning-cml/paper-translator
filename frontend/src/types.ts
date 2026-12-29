@@ -23,6 +23,7 @@ export type BilingualLayout = "side_by_side" | "interleaved" | "top_bottom";
 
 export interface ArtifactRef {
   available: boolean;
+  buildable?: boolean;
   url: string | null;
 }
 

@@ -1180,3 +1180,836 @@ async def test_workbench_provider_switch_ledger_order_locked_retry_and_state_gua
         assert (await client.get(f"/api/jobs/{jid}", headers=AUTH_HEADERS)).json()["job"][
             "status"
         ] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_bilingual_and_reflow_on_demand_build_layout_switch_and_disk_check(
+    tmp_path: Path,
+) -> None:
+    """Verify disk-checked artifact availability, on-demand rebuild, and layout switching."""
+    pdf_path = _make_three_page_academic_pdf(tmp_path / "bilingual_controls.pdf")
+
+    def _factory(cfg, db):
+        return MockLLMClient(
+            model="mock-bilingual-ctrl",
+            target_lang=cfg.target_lang,
+            ledger=TokenLedgerStore(db),
+        )
+
+    app = create_app(
+        data_dir=tmp_path / "data",
+        frontend_dist_dir=None,
+        auth_token=TEST_TOKEN,
+        port=TEST_PORT,
+        llm_client_factory=_factory,
+        start_worker=True,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL) as client,
+    ):
+        # 1. Track B PDF job completes with both bilingual_pdf & bilingual_reflow_pdf available
+        r_up = await client.post(
+            "/api/jobs/upload",
+            files={"file": ("bilingual_controls.pdf", pdf_path.read_bytes(), "application/pdf")},
+            data={
+                "source_lang": "en",
+                "target_lang": "zh",
+                "enable_yolo": "false",
+                "enable_ocr": "false",
+                "bilingual_layout": "side_by_side",
+            },
+            headers=AUTH_HEADERS,
+        )
+        assert r_up.status_code == 201
+        pdf_jid = r_up.json()["job"]["job_id"]
+        done_pdf = await _wait_for_job_status(client, pdf_jid, {"completed"})
+        assert done_pdf["artifacts"]["bilingual_pdf"]["available"] is True
+        assert done_pdf["artifacts"]["bilingual_pdf"]["buildable"] is True
+        assert done_pdf["artifacts"]["bilingual_reflow_pdf"]["available"] is True
+        assert done_pdf["artifacts"]["bilingual_reflow_pdf"]["buildable"] is True
+
+        # 2. Delete both files from disk -> GET /jobs/{id} honestly reports available=False,
+        #    buildable=True (no false-positive 404s)
+        manifest = app.state.workbench.workspace.load_manifest(pdf_jid)
+        assert manifest is not None
+        assert manifest.bilingual_pdf_path and manifest.bilingual_reflow_pdf_path
+        Path(manifest.bilingual_pdf_path).unlink()
+        Path(manifest.bilingual_reflow_pdf_path).unlink()
+
+        after_del = (await client.get(f"/api/jobs/{pdf_jid}", headers=AUTH_HEADERS)).json()["job"]
+        assert after_del["artifacts"]["bilingual_pdf"]["available"] is False
+        assert after_del["artifacts"]["bilingual_pdf"]["buildable"] is True
+        assert after_del["artifacts"]["bilingual_reflow_pdf"]["available"] is False
+        assert after_del["artifacts"]["bilingual_reflow_pdf"]["buildable"] is True
+
+        # 3. On-demand build bilingual_pdf with layout switch -> interleaved (3 * 2 = 6 pages!)
+        r_build_bi = await client.post(
+            f"/api/jobs/{pdf_jid}/artifacts/build",
+            json={"artifact_kind": "bilingual_pdf", "bilingual_layout": "interleaved"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_build_bi.status_code == 200, r_build_bi.text
+        built_job = r_build_bi.json()["job"]
+        assert built_job["bilingual_layout"] == "interleaved"
+        assert built_job["artifacts"]["bilingual_pdf"]["available"] is True
+        assert built_job["artifact_version"] > after_del["artifact_version"]
+
+        r_bi_file = await client.get(
+            f"/api/jobs/{pdf_jid}/files/bilingual_pdf", headers=AUTH_HEADERS
+        )
+        assert r_bi_file.status_code == 200
+        with pymupdf.open(stream=r_bi_file.content, filetype="pdf") as bi_doc:
+            assert len(bi_doc) == 6
+
+        # 4. Layout switch -> top_bottom (3 portrait tall pages)
+        r_build_tb = await client.post(
+            f"/api/jobs/{pdf_jid}/artifacts/build",
+            json={"artifact_kind": "bilingual_pdf", "bilingual_layout": "top_bottom"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_build_tb.status_code == 200, r_build_tb.text
+        assert r_build_tb.json()["job"]["bilingual_layout"] == "top_bottom"
+        r_tb_file = await client.get(
+            f"/api/jobs/{pdf_jid}/files/bilingual_pdf", headers=AUTH_HEADERS
+        )
+        with pymupdf.open(stream=r_tb_file.content, filetype="pdf") as tb_doc:
+            assert len(tb_doc) == 3
+            assert tb_doc[0].rect.height > tb_doc[0].rect.width * 2.0
+
+        # 5. On-demand build bilingual_reflow_pdf restores missing reflow PDF cleanly
+        r_build_rf = await client.post(
+            f"/api/jobs/{pdf_jid}/artifacts/build",
+            json={"artifact_kind": "bilingual_reflow_pdf"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_build_rf.status_code == 200, r_build_rf.text
+        assert r_build_rf.json()["job"]["artifacts"]["bilingual_reflow_pdf"]["available"] is True
+
+        # 6. Transparent self-healing GET on missing bilingual_pdf & bilingual_reflow_pdf
+        manifest2 = app.state.workbench.workspace.load_manifest(pdf_jid)
+        assert manifest2 is not None
+        assert manifest2.bilingual_pdf_path and manifest2.bilingual_reflow_pdf_path
+        Path(manifest2.bilingual_pdf_path).unlink()
+        Path(manifest2.bilingual_reflow_pdf_path).unlink()
+
+        r_auto_bi = await client.get(
+            f"/api/jobs/{pdf_jid}/files/bilingual_pdf", headers=AUTH_HEADERS
+        )
+        assert r_auto_bi.status_code == 200
+        r_auto_rf = await client.get(
+            f"/api/jobs/{pdf_jid}/files/bilingual_reflow_pdf", headers=AUTH_HEADERS
+        )
+        assert r_auto_rf.status_code == 200
+
+        # 7. Track C Markdown: bilingual_pdf unavailable & not buildable (400),
+        #    bilingual_reflow_pdf available & buildable
+        r_md = await client.post(
+            "/api/jobs/upload",
+            files={"file": ("track_c.md", b"# Heading\n\nParagraph text.\n", "text/markdown")},
+            data={"source_lang": "en", "target_lang": "zh"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_md.status_code == 201
+        md_jid = r_md.json()["job"]["job_id"]
+        done_md = await _wait_for_job_status(client, md_jid, {"completed"})
+        assert done_md["artifacts"]["bilingual_pdf"]["available"] is False
+        assert done_md["artifacts"]["bilingual_pdf"]["buildable"] is False
+        assert done_md["artifacts"]["bilingual_reflow_pdf"]["available"] is True
+        assert done_md["artifacts"]["bilingual_reflow_pdf"]["buildable"] is True
+
+        r_md_bi = await client.post(
+            f"/api/jobs/{md_jid}/artifacts/build",
+            json={"artifact_kind": "bilingual_pdf"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_md_bi.status_code == 400
+
+        # Delete Track C reflow PDF and rebuild via API
+        md_manifest = app.state.workbench.workspace.load_manifest(md_jid)
+        assert md_manifest is not None and md_manifest.bilingual_reflow_pdf_path
+        Path(md_manifest.bilingual_reflow_pdf_path).unlink()
+        r_md_rf = await client.post(
+            f"/api/jobs/{md_jid}/artifacts/build",
+            json={"artifact_kind": "bilingual_reflow_pdf"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_md_rf.status_code == 200
+        assert r_md_rf.json()["job"]["artifacts"]["bilingual_reflow_pdf"]["available"] is True
+
+        # 8. Uncompleted job (awaiting glossary review) rejects build cleanly with 400
+        r_wait = await client.post(
+            "/api/jobs/upload",
+            files={"file": ("wait.md", b"# Wait\n\nGlossary review test.\n", "text/markdown")},
+            data={
+                "source_lang": "en",
+                "target_lang": "zh",
+                "pause_for_glossary_review": "true",
+            },
+            headers=AUTH_HEADERS,
+        )
+        assert r_wait.status_code == 201
+        wait_jid = r_wait.json()["job"]["job_id"]
+        await _wait_for_job_status(client, wait_jid, {"awaiting_glossary_review"})
+        r_wait_build = await client.post(
+            f"/api/jobs/{wait_jid}/artifacts/build",
+            json={"artifact_kind": "bilingual_reflow_pdf"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_wait_build.status_code == 400
+
+        # 9. Lazy reflow dirty rebuild after block edit (> reflow_sync_max_pages) + HTML self-heal
+        app.state.workbench.reflow_sync_max_pages = 2  # 3-page PDF triggers lazy dirty flag
+        blks = (await client.get(f"/api/jobs/{pdf_jid}/blocks", headers=AUTH_HEADERS)).json()[
+            "blocks"
+        ]
+        target_blk = next(b for b in blks if b["translatable"])
+        sentinel_edit = "LAZY_REFLOW_SENTINEL_2026"
+        r_ed = await client.patch(
+            f"/api/jobs/{pdf_jid}/blocks/{target_blk['block_id']}",
+            json={
+                "translated_text": f"人工精修测试 {sentinel_edit}",
+                "is_tagged": False,
+                "user_locked": True,
+                "note": "lazy reflow verify",
+                "rerender": True,
+            },
+            headers=AUTH_HEADERS,
+        )
+        assert r_ed.status_code == 200, r_ed.text
+        m_dirty = app.state.workbench.workspace.load_manifest(pdf_jid)
+        assert m_dirty is not None and m_dirty.bilingual_reflow_dirty is True
+        r_lazy_rf = await client.get(
+            f"/api/jobs/{pdf_jid}/files/bilingual_reflow_pdf", headers=AUTH_HEADERS
+        )
+        assert r_lazy_rf.status_code == 200
+        with pymupdf.open(stream=r_lazy_rf.content, filetype="pdf") as lazy_doc:
+            joined = "\n".join(p.get_text("text") for p in lazy_doc)
+            assert sentinel_edit in joined
+        m_clean = app.state.workbench.workspace.load_manifest(pdf_jid)
+        assert m_clean is not None and m_clean.bilingual_reflow_dirty is False
+
+        # Delete bilingual_html on disk -> export & GET self-heal cleanly
+        assert m_clean.bilingual_html_path
+        Path(m_clean.bilingual_html_path).unlink()
+        r_exp_html = await client.post(
+            f"/api/jobs/{pdf_jid}/export",
+            json={"artifact_kind": "bilingual_html"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_exp_html.status_code == 200, r_exp_html.text
+
+        # 10. Track A (LaTeX) bilingual_pdf on-demand build, export & GET self-healing
+        from app.tracks.latex.compiler import discover_texlive_toolchain
+
+        if discover_texlive_toolchain().available:
+            tex_src = (
+                "\\documentclass{article}\n"
+                "\\title{Track A Bilingual Control Test}\n"
+                "\\author{Tester}\n"
+                "\\begin{document}\n"
+                "\\maketitle\n"
+                "\\section{Introduction}\n"
+                "This paragraph validates Track A bilingual rebuild and self-healing export.\n"
+                "\\end{document}\n"
+            )
+            r_tex = await client.post(
+                "/api/jobs/upload",
+                files={"file": ("track_a_ctrl.tex", tex_src.encode("utf-8"), "text/plain")},
+                data={"source_lang": "en", "target_lang": "zh"},
+                headers=AUTH_HEADERS,
+            )
+            assert r_tex.status_code == 201
+            tex_jid = r_tex.json()["job"]["job_id"]
+            done_tex = await _wait_for_job_status(client, tex_jid, {"completed"}, timeout=90.0)
+            assert done_tex["artifacts"]["bilingual_pdf"]["available"] is True
+            assert done_tex["artifacts"]["bilingual_pdf"]["buildable"] is True
+
+            tex_m = app.state.workbench.workspace.load_manifest(tex_jid)
+            assert tex_m is not None and tex_m.bilingual_pdf_path
+            Path(tex_m.bilingual_pdf_path).unlink()
+
+            # Export missing Track A bilingual_pdf self-heals instead of 404
+            r_tex_exp = await client.post(
+                f"/api/jobs/{tex_jid}/export",
+                json={"artifact_kind": "bilingual_pdf"},
+                headers=AUTH_HEADERS,
+            )
+            assert r_tex_exp.status_code == 200, r_tex_exp.text
+
+            # Delete again -> GET /files/bilingual_pdf self-heals cleanly
+            Path(tex_m.bilingual_pdf_path).unlink()
+            r_tex_get = await client.get(
+                f"/api/jobs/{tex_jid}/files/bilingual_pdf", headers=AUTH_HEADERS
+            )
+            assert r_tex_get.status_code == 200
+            assert r_tex_get.content.startswith(b"%PDF")
+
+            # Delete again -> explicit POST /artifacts/build succeeds & bumps artifact_version
+            Path(tex_m.bilingual_pdf_path).unlink()
+            r_tex_bld = await client.post(
+                f"/api/jobs/{tex_jid}/artifacts/build",
+                json={"artifact_kind": "bilingual_pdf"},
+                headers=AUTH_HEADERS,
+            )
+            assert r_tex_bld.status_code == 200, r_tex_bld.text
+            assert r_tex_bld.json()["job"]["artifacts"]["bilingual_pdf"]["available"] is True
+
+
+@pytest.mark.asyncio
+async def test_live_edge_cdp_bilingual_and_reflow_pdf_controls(tmp_path: Path) -> None:
+    """Headless Edge CDP regression test verifying bilingual & reflow PDF controls end-to-end."""
+    import json
+    import os
+    import socket
+    import subprocess
+
+    import websockets
+
+    from app.main import DEFAULT_FRONTEND_DIST
+
+    if not (DEFAULT_FRONTEND_DIST / "index.html").is_file():
+        pytest.skip("frontend/dist/index.html not built")
+
+    edge_candidates = [
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+        / "Microsoft"
+        / "Edge"
+        / "Application"
+        / "msedge.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        / "Microsoft"
+        / "Edge"
+        / "Application"
+        / "msedge.exe",
+    ]
+    edge_exe = next((p for p in edge_candidates if p.is_file()), None)
+    if edge_exe is None:
+        pytest.skip("Microsoft Edge binary not installed")
+
+    pdf_path = _make_three_page_academic_pdf(tmp_path / "cdp_paper.pdf")
+
+    runner = LocalServerRunner(
+        data_dir=tmp_path / "data",
+        frontend_dist_dir=DEFAULT_FRONTEND_DIST,
+        preferred_port=0,
+    )
+    runner.app.state.workbench.llm_client_factory = lambda cfg, db: MockLLMClient(
+        model="mock-cdp-e2e",
+        target_lang=cfg.target_lang,
+        ledger=TokenLedgerStore(db),
+    )
+    runner.start(ready_timeout=15.0)
+
+    # Reserve a free port for Edge remote debugging
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        cdp_port = int(s.getsockname()[1])
+
+    user_data_dir = tmp_path / "edge_profile"
+    proc = subprocess.Popen(
+        [
+            str(edge_exe),
+            "--headless=new",
+            f"--remote-debugging-port={cdp_port}",
+            f"--user-data-dir={user_data_dir}",
+            "--window-size=1440,900",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            runner.bootstrap_url,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ws_url: str | None = None
+        for _ in range(60):
+            try:
+                r = httpx.get(f"http://127.0.0.1:{cdp_port}/json", timeout=1.0)
+                pages = [p for p in r.json() if p.get("type") == "page"]
+                if pages:
+                    ws_url = pages[0]["webSocketDebuggerUrl"]
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.15)
+        assert ws_url, "Edge CDP debug target did not become ready"
+
+        console_errors: list[str] = []
+        js_exceptions: list[str] = []
+        msg_id = 0
+
+        async with websockets.connect(ws_url, max_size=10_000_000) as ws:
+            for method in ("Runtime.enable", "Console.enable"):
+                msg_id += 1
+                await ws.send(json.dumps({"id": msg_id, "method": method}))
+
+            async def cdp_eval(expr: str):
+                nonlocal msg_id
+                msg_id += 1
+                target_id = msg_id
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": target_id,
+                            "method": "Runtime.evaluate",
+                            "params": {
+                                "expression": expr,
+                                "returnByValue": True,
+                                "awaitPromise": True,
+                            },
+                        }
+                    )
+                )
+                while True:
+                    raw = json.loads(await ws.recv())
+                    if raw.get("method") == "Runtime.consoleAPICalled":
+                        params = raw.get("params", {})
+                        if params.get("type") == "error":
+                            console_errors.append(str(params))
+                    elif raw.get("method") == "Runtime.exceptionThrown":
+                        js_exceptions.append(str(raw.get("params")))
+                    elif raw.get("id") == target_id:
+                        return raw.get("result", {}).get("result", {}).get("value")
+
+            async def wait_eval(expr: str, predicate, timeout: float = 12.0):
+                deadline = time.monotonic() + timeout
+                last_val = None
+                while time.monotonic() < deadline:
+                    last_val = await cdp_eval(expr)
+                    if predicate(last_val):
+                        return last_val
+                    await asyncio.sleep(0.15)
+                raise AssertionError(f"Timed out waiting for browser condition; last={last_val!r}")
+
+            # Wait for topbar segmented controls to render
+            await wait_eval(
+                "document.querySelectorAll('.wb-topbar-center .segmented button').length",
+                lambda n: n == 4,
+            )
+
+            # 1. Empty workbench: clicking 双语拼版 PDF & 流式双语 PDF MUST respond & switch views
+            await cdp_eval('document.querySelector(\'button[data-mode="bilingual_pdf"]\').click()')
+            empty_bi = await wait_eval(
+                """
+                (() => {
+                  const btn = document.querySelector('button[data-mode="bilingual_pdf"]');
+                  return {
+                    disabled: btn.disabled,
+                    active: btn.classList.contains('active'),
+                    mainText: document.querySelector('.wb-main')?.textContent || '',
+                  };
+                })()
+                """,
+                lambda v: isinstance(v, dict) and v["active"] is True,
+            )
+            assert empty_bi["disabled"] is False
+            assert "双语拼版 PDF" in empty_bi["mainText"]
+
+            await cdp_eval(
+                'document.querySelector(\'button[data-mode="bilingual_reflow_pdf"]\').click()'
+            )
+            empty_rf = await wait_eval(
+                """
+                (() => {
+                  const btn = document.querySelector('button[data-mode="bilingual_reflow_pdf"]');
+                  return {
+                    disabled: btn.disabled,
+                    active: btn.classList.contains('active'),
+                    mainText: document.querySelector('.wb-main')?.textContent || '',
+                  };
+                })()
+                """,
+                lambda v: isinstance(v, dict) and v["active"] is True,
+            )
+            assert empty_rf["disabled"] is False
+            assert "流式双语 PDF" in empty_rf["mainText"]
+
+            # 2. Upload & complete a 3-page Track B PDF job with a realistic long academic title
+            long_pdf_name = (
+                "1. Understanding Human-AI Collaboration in Music Therapy "
+                "Through Co-Design with Therapists.pdf"
+            )
+            hdrs = {"X-Workbench-Token": runner.auth_token}
+            with httpx.Client(trust_env=False, timeout=30.0) as hc:
+                up = hc.post(
+                    f"{runner.base_url}/api/jobs/upload",
+                    headers=hdrs,
+                    files={"file": (long_pdf_name, pdf_path.read_bytes(), "application/pdf")},
+                    data={
+                        "source_lang": "en",
+                        "target_lang": "zh",
+                        "enable_yolo": "false",
+                        "enable_ocr": "false",
+                        "bilingual_layout": "side_by_side",
+                    },
+                )
+                assert up.status_code == 201
+                pdf_jid = up.json()["job"]["job_id"]
+                for _ in range(120):
+                    jb = hc.get(f"{runner.base_url}/api/jobs/{pdf_jid}", headers=hdrs).json()["job"]
+                    if jb["status"] in {"completed", "failed"}:
+                        break
+                    await asyncio.sleep(0.1)
+                assert jb["status"] == "completed"
+
+            # Verify topbar layout integrity with long paper title at 1440x900 & 1024x680
+            async def check_topbar_geometry() -> None:
+                tb = await wait_eval(
+                    """
+                    (() => {
+                      const bar = document.querySelector('.wb-topbar')?.getBoundingClientRect();
+                      const brand = document.querySelector('.wb-brand')?.getBoundingClientRect();
+                      const center = document.querySelector('.wb-topbar-center')
+                        ?.getBoundingClientRect();
+                      const actions = document.querySelector('.wb-topbar-actions')
+                        ?.getBoundingClientRect();
+                      const btns = Array.from(
+                        document.querySelectorAll('.wb-topbar-center .segmented button')
+                      ).map(b => {
+                        const r = b.getBoundingClientRect();
+                        return {y: r.y, h: r.height, left: r.left, right: r.right};
+                      });
+                      if (!bar || !brand || !center || !actions || btns.length !== 4) return null;
+                      return {
+                        vw: window.innerWidth, tbH: bar.height,
+                        brandRight: brand.right, centerLeft: center.left,
+                        centerRight: center.right, actionsLeft: actions.left,
+                        actionsRight: actions.right, btns,
+                      };
+                    })()
+                    """,
+                    lambda v: isinstance(v, dict),
+                )
+                assert tb["brandRight"] <= tb["centerLeft"] + 1.0, tb
+                assert tb["centerRight"] <= tb["actionsLeft"] + 1.0, tb
+                assert tb["actionsRight"] <= tb["vw"] + 1.0, tb
+                for btn in tb["btns"]:
+                    assert btn["y"] >= 0 and btn["y"] + btn["h"] <= tb["tbH"] + 1.0, tb
+                    assert btn["h"] <= 34.0, tb
+
+            await check_topbar_geometry()
+            msg_id += 1
+            await ws.send(
+                json.dumps(
+                    {
+                        "id": msg_id,
+                        "method": "Emulation.setDeviceMetricsOverride",
+                        "params": {
+                            "width": 1024,
+                            "height": 680,
+                            "deviceScaleFactor": 1,
+                            "mobile": False,
+                        },
+                    }
+                )
+            )
+            await wait_eval("window.innerWidth", lambda w: w == 1024)
+            await check_topbar_geometry()
+            msg_id += 1
+            await ws.send(
+                json.dumps({"id": msg_id, "method": "Emulation.clearDeviceMetricsOverride"})
+            )
+            await wait_eval("window.innerWidth", lambda w: w >= 1350)
+
+            # Wait until reflow PDF (currently selected tab!) renders non-blank ink on canvas
+            reflow_snap = await wait_eval(
+                """
+                (() => {
+                  const st = document.querySelector('.dual-pane-single .pdf-canvas-stage');
+                  const c = document.querySelector('.dual-pane-single canvas');
+                  const h = document.querySelector('.pdf-pane-header')?.textContent || '';
+                  const hidden = !st || st.style.display === 'none';
+                  if (hidden || !c || c.width === 0 || !h.includes('共')) return null;
+                  const sw = Math.min(c.width, 400);
+                  const sh = Math.min(c.height, 400);
+                  const data = c.getContext('2d').getImageData(0, 0, sw, sh).data;
+                  let ink = 0;
+                  for (let i = 0; i < data.length; i += 16) {
+                    if (data[i] < 245 || data[i+1] < 245 || data[i+2] < 245) ink++;
+                  }
+                  const zm = document.querySelector('.viewer-toolbar')?.textContent.match(/\\d+%/);
+                  return {w: c.width, h: c.height, header: h, ink, zoom: zm ? zm[0] : ''};
+                })()
+                """,
+                lambda v: isinstance(v, dict) and v["ink"] > 10,
+            )
+            assert reflow_snap["w"] > 200 and reflow_snap["h"] > 200
+
+            # 3. Click 双语拼版 PDF -> renders 3-page side-by-side PDF, auto-fits BOTH sides
+            #    into viewport, and has ZERO left clipping!
+            await cdp_eval("document.querySelector('button[data-mode=\"bilingual_pdf\"]').click()")
+            bi_snap = await wait_eval(
+                """
+                (() => {
+                  const st = document.querySelector('.dual-pane-single .pdf-canvas-stage');
+                  const c = document.querySelector('.dual-pane-single canvas');
+                  const sc = document.querySelector('.dual-pane-single .pdf-scroll-area');
+                  const h = document.querySelector('.pdf-pane-header')?.textContent || '';
+                  if (!st || st.style.display === 'none' || !c || !sc || !h.includes('共 3 页'))
+                    return null;
+                  const cr = c.getBoundingClientRect();
+                  const sr = sc.getBoundingClientRect();
+                  if (cr.width > sc.clientWidth + 2.0) return null;
+                  const sw = Math.min(c.width, 500);
+                  const sh = Math.min(c.height, 400);
+                  const data = c.getContext('2d').getImageData(0, 0, sw, sh).data;
+                  let ink = 0;
+                  for (let i = 0; i < data.length; i += 16) {
+                    if (data[i] < 245 || data[i+1] < 245 || data[i+2] < 245) ink++;
+                  }
+                  return {
+                    w: c.width, h: c.height, header: h, ink,
+                    cLeft: cr.left, sLeft: sr.left, cW: cr.width, sW: sc.clientWidth,
+                  };
+                })()
+                """,
+                lambda v: isinstance(v, dict) and v["ink"] > 10,
+            )
+            # Guard against left-overflow clipping AND right-half off-screen clipping!
+            assert bi_snap["cLeft"] >= bi_snap["sLeft"] - 1.0, bi_snap
+            assert bi_snap["cW"] <= bi_snap["sW"] + 2.0 and bi_snap["cW"] > 300, bi_snap
+
+            # Verify switching back to 流式双语 PDF keeps independent readable zoom (>= 95%)
+            await cdp_eval(
+                "document.querySelector('button[data-mode=\"bilingual_reflow_pdf\"]').click()"
+            )
+            rf_zoom = await wait_eval(
+                """
+                (() => {
+                  const tbText = document.querySelector('.viewer-toolbar')?.textContent || '';
+                  const zm = tbText.match(/(\\d+)%/);
+                  const st = document.querySelector('.dual-pane-single .pdf-canvas-stage');
+                  if (!zm || !st || st.style.display === 'none') return null;
+                  return parseInt(zm[1], 10);
+                })()
+                """,
+                lambda z: isinstance(z, int) and z >= 95,
+            )
+            assert rf_zoom >= 95
+
+            # Switch back to 双语拼版 PDF and test explicit 适应宽度 button + layout switch
+            await cdp_eval("document.querySelector('button[data-mode=\"bilingual_pdf\"]').click()")
+            await wait_eval(
+                "document.querySelector('.pdf-pane-header')?.textContent || ''",
+                lambda h: "共 3 页" in h,
+            )
+            await cdp_eval("""
+                Array.from(document.querySelectorAll('.viewer-toolbar button'))
+                  .find(b => (b.textContent || '').includes('适应宽度'))
+                  .click()
+            """)
+            fit_snap = await wait_eval(
+                """
+                (() => {
+                  const c = document.querySelector('.dual-pane-single canvas');
+                  const sc = document.querySelector('.dual-pane-single .pdf-scroll-area');
+                  if (!c || !sc) return null;
+                  return {
+                    cW: c.getBoundingClientRect().width,
+                    sW: sc.clientWidth,
+                  };
+                })()
+                """,
+                lambda v: isinstance(v, dict) and v["cW"] <= v["sW"] + 2.0,
+            )
+            assert fit_snap["cW"] > 200
+
+            # 4. Switch bilingual layout in toolbar to interleaved -> reloads to 6 pages AND
+            #    auto-adjusts zoom back to comfortable portrait (>= 90%)!
+            await cdp_eval("""
+                (() => {
+                  const sel = document.querySelector('.viewer-toolbar select');
+                  const proto = HTMLSelectElement.prototype;
+                  const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+                  setter.call(sel, 'interleaved');
+                  sel.dispatchEvent(new Event('change', { bubbles: true }));
+                })()
+            """)
+            interleaved_snap = await wait_eval(
+                """
+                (() => {
+                  const h = document.querySelector('.pdf-pane-header')?.textContent || '';
+                  const st = document.querySelector('.dual-pane-single .pdf-canvas-stage');
+                  const c = document.querySelector('.dual-pane-single canvas');
+                  const tbText = document.querySelector('.viewer-toolbar')?.textContent || '';
+                  const zm = tbText.match(/(\\d+)%/);
+                  if (!st || st.style.display === 'none' || !c || !zm) return null;
+                  return {header: h, w: c.width, zoom: parseInt(zm[1], 10)};
+                })()
+                """,
+                lambda v: (
+                    isinstance(v, dict)
+                    and "共 6 页" in v["header"]
+                    and v["w"] > 100
+                    and v["zoom"] >= 90
+                ),
+                timeout=15.0,
+            )
+            assert "interleaved" in interleaved_snap["header"]
+
+            # 5. Upload & complete a Track C Markdown job -> click it -> check Track C guidance
+            #    in 双语拼版 PDF and 1-click switch to 流式双语 PDF!
+            with httpx.Client(trust_env=False, timeout=30.0) as hc:
+                up2 = hc.post(
+                    f"{runner.base_url}/api/jobs/upload",
+                    headers=hdrs,
+                    files={
+                        "file": (
+                            "cdp_notes.md",
+                            b"# CDP Notes\n\nMarkdown reflow PDF verification.\n",
+                            "text/markdown",
+                        )
+                    },
+                    data={"source_lang": "en", "target_lang": "zh"},
+                )
+                assert up2.status_code == 201
+                md_jid = up2.json()["job"]["job_id"]
+                for _ in range(120):
+                    jb2 = hc.get(f"{runner.base_url}/api/jobs/{md_jid}", headers=hdrs).json()["job"]
+                    if jb2["status"] in {"completed", "failed"}:
+                        break
+                    await asyncio.sleep(0.1)
+                assert jb2["status"] == "completed"
+
+            # Click the newly added Markdown job card in the sidebar
+            await wait_eval(
+                """
+                (() => {
+                  const cards = Array.from(document.querySelectorAll('.job-card'));
+                  const mdCard = cards.find(el => (el.textContent || '').includes('cdp_notes'));
+                  if (!mdCard) return false;
+                  mdCard.click();
+                  return true;
+                })()
+                """,
+                lambda ok: ok is True,
+            )
+
+            # While on 双语拼版 PDF for Track C, pane fills height and offers 1-click switch
+            md_bi_state = await wait_eval(
+                """
+                (() => {
+                  const single = document.querySelector('.dual-pane-single');
+                  const pane = document.querySelector('.dual-pane-single .pdf-pane');
+                  const text = pane?.textContent || '';
+                  if (!single || !pane || !text.includes('切换到流式双语 PDF')) return null;
+                  return {
+                    singleH: single.getBoundingClientRect().height,
+                    paneH: pane.getBoundingClientRect().height,
+                    text,
+                  };
+                })()
+                """,
+                lambda v: isinstance(v, dict),
+            )
+            assert md_bi_state["paneH"] >= md_bi_state["singleH"] - 2.0
+
+            # Delete Track C reflow PDF on disk to ALSO verify 1-click on-demand UI rebuild!
+            md_manifest = runner.app.state.workbench.workspace.load_manifest(md_jid)
+            assert md_manifest is not None and md_manifest.bilingual_reflow_pdf_path
+            Path(md_manifest.bilingual_reflow_pdf_path).unlink()
+
+            # Trigger jobs refresh via switching selection back & forth or page reload?
+            # Even simpler: click PDF card then back to MD card (or let SSE / click refresh),
+            # here reload page cleanly to pull fresh disk-checked /api/jobs metadata:
+            await cdp_eval("location.reload()")
+            await wait_eval(
+                "document.querySelectorAll('.job-card').length",
+                lambda n: n == 2,
+            )
+            await cdp_eval("""
+                (() => {
+                  const cards = Array.from(document.querySelectorAll('.job-card'));
+                  const mdCard = cards.find(el => (el.textContent || '').includes('cdp_notes'));
+                  mdCard.click();
+                  document.querySelector('button[data-mode="bilingual_reflow_pdf"]').click();
+                })()
+            """)
+            # UI shows on-demand "立即生成流式双语 PDF" button -> click it!
+            await wait_eval(
+                """
+                (() => {
+                  const btn = Array.from(document.querySelectorAll('.dual-pane-single button'))
+                    .find(b => (b.textContent || '').includes('立即生成流式双语 PDF'));
+                  if (!btn) return false;
+                  btn.click();
+                  return true;
+                })()
+                """,
+                lambda ok: ok is True,
+            )
+            md_rf_snap = await wait_eval(
+                """
+                (() => {
+                  const sel = 'button[data-mode="bilingual_reflow_pdf"]';
+                  const active = Boolean(
+                    document.querySelector(sel)?.classList.contains('active')
+                  );
+                  const st = document.querySelector('.dual-pane-single .pdf-canvas-stage');
+                  const c = document.querySelector('.dual-pane-single canvas');
+                  const h = document.querySelector('.pdf-pane-header')?.textContent || '';
+                  if (!st || st.style.display === 'none') return null;
+                  return {active, header: h, w: c ? c.width : 0, h: c ? c.height : 0};
+                })()
+                """,
+                lambda v: (
+                    isinstance(v, dict)
+                    and v["active"]
+                    and v["w"] > 200
+                    and "共" in v["header"]
+                ),
+                timeout=15.0,
+            )
+            assert md_rf_snap["h"] > 200
+
+            # 6. Delete Track C reflow PDF again -> click topbar "导出成品" -> self-heals on disk
+            #    AND refreshes viewer UI immediately to render the regenerated canvas!
+            md_manifest2 = runner.app.state.workbench.workspace.load_manifest(md_jid)
+            assert md_manifest2 is not None and md_manifest2.bilingual_reflow_pdf_path
+            Path(md_manifest2.bilingual_reflow_pdf_path).unlink()
+            await cdp_eval("location.reload()")
+            await wait_eval("document.querySelectorAll('.job-card').length", lambda n: n == 2)
+            await cdp_eval("""
+                (() => {
+                  const cards = Array.from(document.querySelectorAll('.job-card'));
+                  const mdCard = cards.find(el => (el.textContent || '').includes('cdp_notes'));
+                  mdCard.click();
+                  document.querySelector('button[data-mode="bilingual_reflow_pdf"]').click();
+                })()
+            """)
+            await wait_eval(
+                "document.querySelector('.dual-pane-single')?.textContent || ''",
+                lambda txt: "立即生成流式双语 PDF" in txt,
+            )
+            await cdp_eval("""
+                Array.from(document.querySelectorAll('.wb-topbar-actions button'))
+                  .find(b => (b.textContent || '').includes('导出成品'))
+                  .click()
+            """)
+            healed_snap = await wait_eval(
+                """
+                (() => {
+                  const st = document.querySelector('.dual-pane-single .pdf-canvas-stage');
+                  const c = document.querySelector('.dual-pane-single canvas');
+                  const h = document.querySelector('.pdf-pane-header')?.textContent || '';
+                  if (!st || st.style.display === 'none' || !c || !h.includes('共')) return null;
+                  return {w: c.width, header: h};
+                })()
+                """,
+                lambda v: isinstance(v, dict) and v["w"] > 200,
+                timeout=15.0,
+            )
+            assert healed_snap["w"] > 200
+
+            assert console_errors == [], f"Console errors during Edge CDP test: {console_errors}"
+            assert js_exceptions == [], f"JS exceptions during Edge CDP test: {js_exceptions}"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        runner.stop()

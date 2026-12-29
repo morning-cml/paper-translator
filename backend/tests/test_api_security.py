@@ -402,6 +402,25 @@ async def test_export_rejects_executable_without_writing_and_auth_cross_site_blo
         assert not (tmp_path / "data" / "exports" / "dropper.exe").exists()
         assert list((tmp_path / "data" / "exports").iterdir()) == []
 
+        # On-demand artifact build endpoint enforces token, Origin, and blocks text/plain
+        r_build_noauth = await client.post(
+            f"/api/jobs/{jid}/artifacts/build",
+            json={"artifact_kind": "bilingual_reflow_pdf"},
+        )
+        assert r_build_noauth.status_code == 401
+        r_build_origin = await client.post(
+            f"/api/jobs/{jid}/artifacts/build",
+            json={"artifact_kind": "bilingual_reflow_pdf"},
+            headers={**headers, "Origin": "https://evil.example"},
+        )
+        assert r_build_origin.status_code == 403
+        r_build_plain = await client.post(
+            f"/api/jobs/{jid}/artifacts/build",
+            content='{"artifact_kind":"bilingual_reflow_pdf"}',
+            headers={**headers, "Content-Type": "text/plain"},
+        )
+        assert r_build_plain.status_code == 415
+
         # Retranslate error MUST redact any API key / Bearer secret from HTTP 502 response
         blks = (await client.get(f"/api/jobs/{jid}/blocks", headers=headers)).json()["blocks"]
         bid = blks[0]["block_id"]

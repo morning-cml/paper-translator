@@ -271,6 +271,25 @@ export async function exportJobArtifact(
   });
 }
 
+export async function buildJobArtifact(
+  jobId: string,
+  body: {
+    artifact_kind: "bilingual_pdf" | "bilingual_reflow_pdf" | "bilingual_html";
+    bilingual_layout?: BilingualLayout;
+  }
+): Promise<{
+  built: boolean;
+  artifact_kind: string;
+  filename: string;
+  job: JobItem;
+}> {
+  return apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/artifacts/build`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 export async function revealJobArtifact(jobId: string, artifactKind: string): Promise<void> {
   await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/reveal`, {
     method: "POST",

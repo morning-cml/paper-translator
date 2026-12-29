@@ -1913,6 +1913,7 @@ class WorkbenchService:
                     font_engine=self.font_engine,
                 )
                 manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
+                manifest.bilingual_reflow_dirty = False
                 manifest.partial_render_count += 1
             finally:
                 with contextlib.suppress(Exception):
@@ -1967,6 +1968,7 @@ class WorkbenchService:
             manifest.translated_output_path = str(tr_out)
             manifest.bilingual_output_path = str(bi_out)
             manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
+            manifest.bilingual_reflow_dirty = False
             manifest.bilingual_html_path = str(bi_html)
             manifest.partial_render_count += 1
 
@@ -2385,32 +2387,244 @@ class WorkbenchService:
     # Artifact Resolution & Export
     # ------------------------------------------------------------------
 
-    async def ensure_artifact_fresh(self, job_id: str, artifact_kind: str) -> Path:
-        """Ensure lazy artifacts (e.g., large-doc reflow PDF after partial edits) are fresh."""
+    def _safe_artifact_stem(self, job_id: str, manifest: JobArtifactManifest) -> str:
+        raw_stem = (
+            manifest.arxiv_ref.replace("/", "_")
+            if manifest.arxiv_ref
+            else (Path(manifest.source_name or manifest.source_path).stem or job_id)
+        )
+        return self.path_whitelist.sanitize_filename(raw_stem, default_name=job_id)
+
+    async def _build_artifact_locked(
+        self,
+        job: JobRecord,
+        manifest: JobArtifactManifest,
+        artifact_kind: str,
+        *,
+        bilingual_layout: BilingualLayout | None = None,
+    ) -> Path:
+        """Build `bilingual_pdf` / `bilingual_reflow_pdf` / `bilingual_html` under job lock."""
+        job_id = job.job_id
+        out_dir = self.workspace.output_dir_for_job(job_id)
+        src_stem = self._safe_artifact_stem(job_id, manifest)
+
+        if artifact_kind == "bilingual_pdf":
+            if manifest.track == TrackType.PDF:
+                orig_raw = manifest.original_pdf_path or manifest.source_path
+                tr_raw = manifest.translated_pdf_path
+                if not orig_raw or not tr_raw:
+                    raise FileNotFoundError(
+                        "Original or translated PDF is missing for bilingual composition."
+                    )
+                src_pdf = self.path_whitelist.require_readable(orig_raw)
+                tr_pdf = self.path_whitelist.require_artifact(tr_raw)
+                bi_layout: BilingualLayout = (
+                    bilingual_layout
+                    if bilingual_layout in {"side_by_side", "interleaved", "top_bottom"}
+                    else (
+                        manifest.bilingual_layout
+                        if manifest.bilingual_layout
+                        in {"side_by_side", "interleaved", "top_bottom"}
+                        else "side_by_side"
+                    )
+                )
+                bi_pdf_path = (
+                    out_dir / f"{src_pdf.stem}_bilingual_{bi_layout}_{job.target_lang}.pdf"
+                )
+                bi_rep = await asyncio.to_thread(
+                    build_bilingual_pdf,
+                    src_pdf,
+                    tr_pdf,
+                    bi_pdf_path,
+                    layout=bi_layout,
+                )
+                manifest.bilingual_layout = bi_layout
+                manifest.bilingual_pdf_path = bi_rep.output_path
+                manifest.bilingual_output_path = bi_rep.output_path
+                return self.path_whitelist.require_artifact(bi_rep.output_path)
+
+            if manifest.track == TrackType.LATEX:
+                _, _, doc = await asyncio.to_thread(self._load_job_context, job_id)
+                cfg = self._build_job_config(job, manifest)
+                llm_client = self.llm_client_factory(cfg, self.db)
+                try:
+                    brain = TranslationBrain(db=self.db, config=cfg, llm_client=llm_client)
+                    project = await self._load_or_restore_latex_project(
+                        manifest, out_dir, main_tex=manifest.latex_main_tex
+                    )
+                    src_lang = cfg.source_lang if cfg.source_lang != "auto" else "en"
+                    parsed = await asyncio.to_thread(
+                        parse_latex_project,
+                        project,
+                        source_lang=src_lang,
+                        target_lang=job.target_lang,
+                    )
+                    await asyncio.to_thread(
+                        _sync_translations_onto_doc,
+                        parsed.doc,
+                        doc,
+                        self.override_store,
+                        job.target_lang,
+                    )
+                    stem = (
+                        project.arxiv_id.replace("/", "_")
+                        if project.arxiv_id
+                        else Path(project.main_tex).stem
+                    )
+                    latex_pipeline = TrackALatexPipeline(brain)
+                    res = await latex_pipeline.compile_parsed(
+                        parsed,
+                        out_dir,
+                        options=LatexPipelineOptions(
+                            source_lang=src_lang,
+                            target_lang=job.target_lang,
+                            main_tex=project.main_tex,
+                            build_translated=False,
+                            build_bilingual=True,
+                            save_ir_json=False,
+                        ),
+                        output_stem=stem,
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        await llm_client.aclose()
+                if not (res.bilingual_compile and res.bilingual_compile.success):
+                    err_msg = (
+                        res.bilingual_compile.error_summary
+                        if res.bilingual_compile
+                        else "Bilingual LaTeX compilation failed."
+                    )
+                    raise RuntimeError(err_msg or "Bilingual LaTeX compilation failed.")
+                assert res.bilingual_compile.pdf_path is not None
+                manifest.bilingual_pdf_path = res.bilingual_compile.pdf_path
+                manifest.bilingual_output_path = res.bilingual_compile.pdf_path
+                if res.bilingual_synctex_json_path:
+                    manifest.bilingual_synctex_json_path = res.bilingual_synctex_json_path
+                return self.path_whitelist.require_artifact(res.bilingual_compile.pdf_path)
+
+            raise ValueError(
+                f"Track {manifest.track.value!r} does not support PDF-to-PDF bilingual "
+                "composition; use 'bilingual_reflow_pdf' instead."
+            )
+
         if artifact_kind == "bilingual_reflow_pdf":
+            _, _, doc = await asyncio.to_thread(self._load_job_context, job_id)
+            reflow_pdf = out_dir / f"{src_stem}_bilingual_reflow_{job.target_lang}.pdf"
+            reflow_rep = await asyncio.to_thread(
+                render_bilingual_reflow_pdf,
+                doc,
+                reflow_pdf,
+                options=ReflowPdfOptions(
+                    source_lang=doc.metadata.source_lang,
+                    target_lang=job.target_lang,
+                ),
+                font_engine=self.font_engine,
+            )
+            manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
+            manifest.bilingual_reflow_dirty = False
+            return self.path_whitelist.require_artifact(reflow_rep.output_path)
+
+        if artifact_kind == "bilingual_html":
+            _, _, doc = await asyncio.to_thread(self._load_job_context, job_id)
+            bi_html = out_dir / f"{src_stem}_bilingual_{job.target_lang}.html"
+            html_out = await asyncio.to_thread(render_bilingual_html, doc, bi_html)
+            manifest.bilingual_html_path = str(html_out)
+            return self.path_whitelist.require_artifact(html_out)
+
+        raise ValueError(f"Unsupported on-demand artifact kind: {artifact_kind!r}")
+
+    async def build_artifact_on_demand(
+        self,
+        job_id: str,
+        artifact_kind: str,
+        *,
+        bilingual_layout: BilingualLayout | None = None,
+    ) -> tuple[JobRecord, JobArtifactManifest, Path]:
+        """Build or regenerate a bilingual PDF / reflow PDF / HTML artifact on demand."""
+        if artifact_kind not in {"bilingual_pdf", "bilingual_reflow_pdf", "bilingual_html"}:
+            raise ValueError(f"Unsupported on-demand artifact kind: {artifact_kind!r}")
+
+        async with self._get_job_lock(job_id):
+            job = await asyncio.to_thread(self.job_store.get_job, job_id)
+            if job is None:
+                raise KeyError(f"Job not found: {job_id!r}")
+            manifest = await asyncio.to_thread(self.workspace.load_manifest, job_id)
+            if manifest is None:
+                raise KeyError(f"Job manifest not found: {job_id!r}")
+            if job.status != JobStatus.COMPLETED:
+                raise ValueError(
+                    f"Job {job_id!r} must be completed before building {artifact_kind!r} "
+                    f"(current status: {job.status.value!r})."
+                )
+
+            built_path = await self._build_artifact_locked(
+                job,
+                manifest,
+                artifact_kind,
+                bilingual_layout=bilingual_layout,
+            )
+            manifest.artifact_version += 1
+            await asyncio.to_thread(self.workspace.save_manifest, manifest)
+            self.event_bus.publish(
+                "render_completed",
+                job_id=job_id,
+                doc_id=manifest.doc_id,
+                data={
+                    "artifact_version": manifest.artifact_version,
+                    "artifact_kind": artifact_kind,
+                    "partial": True,
+                },
+            )
+            return job, manifest, built_path
+
+    async def ensure_artifact_fresh(self, job_id: str, artifact_kind: str) -> Path:
+        """Ensure lazy/missing buildable bilingual artifacts are fresh before serving/exporting."""
+        if artifact_kind in {"bilingual_reflow_pdf", "bilingual_pdf", "bilingual_html"}:
             manifest_peek = await asyncio.to_thread(self.workspace.load_manifest, job_id)
-            if manifest_peek is not None and manifest_peek.bilingual_reflow_dirty:
+            job_peek = await asyncio.to_thread(self.job_store.get_job, job_id)
+
+            def _needs_rebuild(
+                j: JobRecord | None, m: JobArtifactManifest | None
+            ) -> bool:
+                if m is None:
+                    return False
+                has_ir = bool(m.ir_json_path and Path(m.ir_json_path).is_file())
+                completed = j is not None and j.status == JobStatus.COMPLETED
+                if artifact_kind == "bilingual_reflow_pdf":
+                    missing = not (
+                        m.bilingual_reflow_pdf_path
+                        and Path(m.bilingual_reflow_pdf_path).is_file()
+                    )
+                    return bool(m.bilingual_reflow_dirty and has_ir) or (
+                        completed and has_ir and missing
+                    )
+                if artifact_kind == "bilingual_html":
+                    missing = not (
+                        m.bilingual_html_path and Path(m.bilingual_html_path).is_file()
+                    )
+                    return completed and has_ir and missing
+                # bilingual_pdf: self-heal missing file on completed Track B PDF or Track A LaTeX
+                missing = not (m.bilingual_pdf_path and Path(m.bilingual_pdf_path).is_file())
+                if not (completed and missing):
+                    return False
+                if m.track == TrackType.PDF:
+                    orig_raw = m.original_pdf_path or m.source_path
+                    return bool(
+                        orig_raw
+                        and Path(orig_raw).is_file()
+                        and m.translated_pdf_path
+                        and Path(m.translated_pdf_path).is_file()
+                    )
+                if m.track == TrackType.LATEX:
+                    return has_ir
+                return False
+
+            if _needs_rebuild(job_peek, manifest_peek):
                 async with self._get_job_lock(job_id):
-                    job, manifest, doc = await asyncio.to_thread(self._load_job_context, job_id)
-                    if manifest.bilingual_reflow_dirty:
-                        out_dir = self.workspace.output_dir_for_job(job_id)
-                        src_name = Path(manifest.source_name or manifest.source_path).stem or job_id
-                        reflow_pdf = Path(
-                            manifest.bilingual_reflow_pdf_path
-                            or (out_dir / f"{src_name}_bilingual_reflow_{job.target_lang}.pdf")
-                        )
-                        reflow_rep = await asyncio.to_thread(
-                            render_bilingual_reflow_pdf,
-                            doc,
-                            reflow_pdf,
-                            options=ReflowPdfOptions(
-                                source_lang=doc.metadata.source_lang,
-                                target_lang=job.target_lang,
-                            ),
-                            font_engine=self.font_engine,
-                        )
-                        manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
-                        manifest.bilingual_reflow_dirty = False
+                    job = await asyncio.to_thread(self.job_store.get_job, job_id)
+                    manifest = await asyncio.to_thread(self.workspace.load_manifest, job_id)
+                    if job is not None and manifest is not None and _needs_rebuild(job, manifest):
+                        await self._build_artifact_locked(job, manifest, artifact_kind)
                         await asyncio.to_thread(self.workspace.save_manifest, manifest)
         return await asyncio.to_thread(self.resolve_artifact_path, job_id, artifact_kind)
 

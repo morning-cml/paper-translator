@@ -85,6 +85,9 @@ button {
   font-weight: 700;
   font-size: 14px;
   letter-spacing: -0.01em;
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
 }
 
 .wb-brand-badge {
@@ -98,19 +101,62 @@ button {
   justify-content: center;
   font-size: 12px;
   font-weight: 800;
+  flex-shrink: 0;
+}
+
+.wb-brand-name {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.wb-brand .wb-brand-chip {
+  display: block;
+  min-width: 0;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .wb-topbar-center {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 .wb-topbar-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1260px) {
+  .wb-brand .wb-brand-chip {
+    display: none;
+  }
+}
+
+@media (max-width: 1080px) {
+  .wb-topbar {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .wb-brand {
+    flex: 0 0 auto;
+  }
+  .wb-brand .wb-brand-name {
+    display: none;
+  }
+  .wb-topbar-center .segmented button {
+    padding: 4px 7px;
+    font-size: 11.5px;
+  }
+  .wb-topbar-actions .btn-sm {
+    padding: 4px 6px;
+    font-size: 11.5px;
+  }
 }
 
 .wb-body {
@@ -195,6 +241,9 @@ button {
 }
 
 .segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
@@ -202,12 +251,37 @@ button {
   border-radius: 4px;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s, color 0.14s, opacity 0.14s;
+}
+
+.segmented button:hover:not(:disabled):not(.active) {
+  background: rgba(255, 255, 255, 0.65);
+  color: var(--text);
 }
 
 .segmented button.active {
   background: var(--surface);
   color: var(--accent);
   box-shadow: var(--shadow-sm);
+}
+
+.segmented button.unavailable:not(.active) {
+  color: var(--text-muted);
+}
+
+.segmented button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.segmented-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--emerald);
+  flex-shrink: 0;
 }
 
 .field-input,
@@ -489,9 +563,11 @@ button {
 }
 
 .pdf-pane {
+  flex: 1;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
   background: #e6e9f0;
 }
 
@@ -515,8 +591,13 @@ button {
   padding: 16px;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   gap: 16px;
+}
+
+.pdf-scroll-area > .empty-state {
+  width: 100%;
+  margin: auto;
 }
 
 .pdf-canvas-stage {
@@ -524,6 +605,8 @@ button {
   background: #fff;
   box-shadow: 0 4px 18px rgba(15, 23, 42, 0.14);
   line-height: 0;
+  margin: 0 auto;
+  flex-shrink: 0;
 }
 
 .pdf-overlay-layer {

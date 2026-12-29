@@ -25,6 +25,7 @@ from app.api.schemas import (
     ArxivSubmitRequest,
     BlockEditRequest,
     BlockRetranslateRequest,
+    BuildArtifactRequest,
     ExportArtifactRequest,
     LocalPathSubmitRequest,
     RetryFailedRequest,
@@ -510,6 +511,10 @@ async def serve_job_artifact(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
 
     media_type, _ = mimetypes.guess_type(str(safe_path))
     if safe_path.suffix.lower() == ".pdf":
@@ -534,6 +539,42 @@ async def serve_job_artifact(
     )
 
 
+@router.post("/jobs/{job_id}/artifacts/build")
+async def build_job_artifact(
+    job_id: str,
+    body: BuildArtifactRequest,
+    _token: str = Depends(require_auth),
+    wb: WorkbenchService = Depends(get_workbench),
+) -> dict[str, Any]:
+    """Build or regenerate bilingual_pdf / bilingual_reflow_pdf / bilingual_html on demand."""
+    try:
+        job, manifest, built_path = await wb.build_artifact_on_demand(
+            job_id,
+            body.artifact_kind,
+            bilingual_layout=body.bilingual_layout,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
+
+    usage = await asyncio.to_thread(wb.ledger_store.summarize, job_id=job_id)
+    return {
+        "built": True,
+        "artifact_kind": body.artifact_kind,
+        "filename": built_path.name,
+        "job": serialize_job_bundle(job, manifest, usage),
+    }
+
+
 @router.post("/jobs/{job_id}/export")
 async def export_job_artifact(
     job_id: str,
@@ -555,6 +596,10 @@ async def export_job_artifact(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
 
     return {
         "exported": True,
@@ -588,5 +633,9 @@ async def reveal_job_artifact(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
 
     return {"revealed": True, "filename": revealed.name, "path": str(revealed)}

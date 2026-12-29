@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -68,6 +69,11 @@ class RetryFailedRequest(BaseModel):
 class ExportArtifactRequest(BaseModel):
     artifact_kind: str = "translated_pdf"
     filename: str | None = None
+
+
+class BuildArtifactRequest(BaseModel):
+    artifact_kind: Literal["bilingual_pdf", "bilingual_reflow_pdf", "bilingual_html"]
+    bilingual_layout: BilingualLayout | None = None
 
 
 class RevealArtifactRequest(BaseModel):
@@ -147,6 +153,15 @@ class TokenExchangeRequest(BaseModel):
     token: str = Field(min_length=1)
 
 
+def _safe_file_exists(raw_path: Any) -> bool:
+    if not raw_path:
+        return False
+    try:
+        return Path(str(raw_path)).is_file()
+    except OSError:
+        return False
+
+
 def serialize_job_bundle(
     job: Any,
     manifest: Any | None,
@@ -176,6 +191,12 @@ def serialize_job_bundle(
 
         jid = job.job_id
         ver = m["artifact_version"]
+        is_completed = str(data.get("status") or "") == "completed"
+        track = str(m.get("track") or "")
+        has_ir = _safe_file_exists(m.get("ir_json_path"))
+        has_orig_pdf = _safe_file_exists(m.get("original_pdf_path"))
+        has_tr_pdf = _safe_file_exists(m.get("translated_pdf_path"))
+
         for kind, field_name in (
             ("original_pdf", "original_pdf_path"),
             ("translated_pdf", "translated_pdf_path"),
@@ -188,7 +209,18 @@ def serialize_job_bundle(
             ("synctex_json", "synctex_json_path"),
             ("bilingual_synctex_json", "bilingual_synctex_json_path"),
         ):
-            available = bool(m.get(field_name))
+            available = _safe_file_exists(m.get(field_name))
+            if kind in {"bilingual_reflow_pdf", "bilingual_html"}:
+                buildable = is_completed and has_ir
+            elif kind == "bilingual_pdf":
+                if track == "pdf":
+                    buildable = is_completed and has_orig_pdf and has_tr_pdf
+                elif track == "latex":
+                    buildable = is_completed and has_ir
+                else:
+                    buildable = False
+            else:
+                buildable = False
             # `original_pdf` is immutable for a job — keep its URL version-stable so partial
             # writeback edits refresh ONLY the translated/bilingual panes in the browser.
             url = (
@@ -198,6 +230,7 @@ def serialize_job_bundle(
             )
             artifacts[kind] = {
                 "available": available,
+                "buildable": buildable,
                 "url": url,
             }
     data["artifacts"] = artifacts

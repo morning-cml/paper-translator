@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import {
   approveGlossary,
+  buildJobArtifact,
   cancelJob,
   checkAuthStatus,
   deleteJob,
@@ -39,6 +40,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { SidebarQueue } from "./components/SidebarQueue";
 import type {
   AppConfigState,
+  BilingualLayout,
   BlockInspectItem,
   JobItem,
   LanguageOption,
@@ -72,6 +74,7 @@ export const App: React.FC = () => {
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [showInspector, setShowInspector] = useState(true);
   const [viewerMode, setViewerMode] = useState<ViewerMode>("dual_pdf");
+  const [buildingArtifactKind, setBuildingArtifactKind] = useState<string | null>(null);
 
   const [config, setConfig] = useState<AppConfigState | null>(null);
   const [providers, setProviders] = useState<Record<string, ProviderPreset>>({});
@@ -289,24 +292,59 @@ export const App: React.FC = () => {
     }
   }
 
+  async function handleBuildArtifact(
+    artifactKind: "bilingual_pdf" | "bilingual_reflow_pdf",
+    bilingualLayout?: BilingualLayout
+  ): Promise<void> {
+    if (!activeJob) return;
+    setBuildingArtifactKind(artifactKind);
+    try {
+      const res = await buildJobArtifact(activeJob.job_id, {
+        artifact_kind: artifactKind,
+        bilingual_layout: bilingualLayout,
+      });
+      setJobs((prev) => prev.map((j) => (j.job_id === res.job.job_id ? res.job : j)));
+      const label = artifactKind === "bilingual_pdf" ? "双语拼版 PDF" : "流式双语 PDF";
+      showToast(
+        bilingualLayout
+          ? `已切换为 ${bilingualLayout} 版式并重新生成${label}`
+          : `已生成${label}`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "生成 PDF 失败");
+    } finally {
+      setBuildingArtifactKind(null);
+    }
+  }
+
+  function resolveActiveArtifactKind(job: JobItem, mode: ViewerMode): string {
+    const biPdfReady = Boolean(
+      job.artifacts?.bilingual_pdf?.available || job.artifacts?.bilingual_pdf?.buildable
+    );
+    const reflowReady = Boolean(
+      job.artifacts?.bilingual_reflow_pdf?.available ||
+        job.artifacts?.bilingual_reflow_pdf?.buildable
+    );
+    const htmlReady = Boolean(
+      job.artifacts?.bilingual_html?.available || job.artifacts?.bilingual_html?.buildable
+    );
+    if (mode === "bilingual_reflow_pdf" && reflowReady) return "bilingual_reflow_pdf";
+    if (mode === "bilingual_pdf" && biPdfReady) return "bilingual_pdf";
+    if (mode === "bilingual_stream" && htmlReady) return "bilingual_html";
+    if (job.artifacts?.translated_pdf?.available) return "translated_pdf";
+    if (job.artifacts?.translated_output?.available) return "translated_output";
+    return "bilingual_html";
+  }
+
   async function handleExportActive(explicitKind?: string): Promise<void> {
     if (!activeJob) return;
-    const kind =
-      explicitKind ||
-      (viewerMode === "bilingual_reflow_pdf" &&
-      activeJob.artifacts?.bilingual_reflow_pdf?.available
-        ? "bilingual_reflow_pdf"
-        : viewerMode === "bilingual_pdf" && activeJob.artifacts?.bilingual_pdf?.available
-          ? "bilingual_pdf"
-          : viewerMode === "bilingual_stream" && activeJob.artifacts?.bilingual_html?.available
-            ? "bilingual_html"
-            : activeJob.artifacts?.translated_pdf?.available
-              ? "translated_pdf"
-              : activeJob.artifacts?.translated_output?.available
-                ? "translated_output"
-                : "bilingual_html");
+    const kind = explicitKind || resolveActiveArtifactKind(activeJob, viewerMode);
+    const wasAvailable = Boolean(activeJob.artifacts?.[kind]?.available);
     try {
       const res = await exportJobArtifact(activeJob.job_id, kind);
+      if (!wasAvailable) {
+        await refreshJobs();
+      }
       showToast(`已导出到 data/exports/${res.filename}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "导出失败");
@@ -315,21 +353,13 @@ export const App: React.FC = () => {
 
   async function handleRevealActive(): Promise<void> {
     if (!activeJob) return;
-    const kind =
-      viewerMode === "bilingual_reflow_pdf" &&
-      activeJob.artifacts?.bilingual_reflow_pdf?.available
-        ? "bilingual_reflow_pdf"
-        : viewerMode === "bilingual_pdf" && activeJob.artifacts?.bilingual_pdf?.available
-          ? "bilingual_pdf"
-          : viewerMode === "bilingual_stream" && activeJob.artifacts?.bilingual_html?.available
-            ? "bilingual_html"
-            : activeJob.artifacts?.translated_pdf?.available
-              ? "translated_pdf"
-              : activeJob.artifacts?.translated_output?.available
-                ? "translated_output"
-                : "bilingual_html";
+    const kind = resolveActiveArtifactKind(activeJob, viewerMode);
+    const wasAvailable = Boolean(activeJob.artifacts?.[kind]?.available);
     try {
       await revealJobArtifact(activeJob.job_id, kind);
+      if (!wasAvailable) {
+        await refreshJobs();
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "打开目录失败");
     }
@@ -375,10 +405,15 @@ export const App: React.FC = () => {
     <div className="wb-shell">
       <header className="wb-topbar">
         <div className="wb-brand">
-          <span className="wb-brand-badge">PT</span>
-          <span>PaperTranslator v2</span>
+          <span className="wb-brand-badge" title="PaperTranslator v2">
+            PT
+          </span>
+          <span className="wb-brand-name">PaperTranslator v2</span>
           {activeJob && (
-            <span className="chip">
+            <span
+              className="chip wb-brand-chip"
+              title={`${(activeJob.track || "pdf").toUpperCase()} · ${activeJob.title || activeJob.source_name}`}
+            >
               {(activeJob.track || "pdf").toUpperCase()} · {activeJob.title || activeJob.source_name}
             </span>
           )}
@@ -387,29 +422,65 @@ export const App: React.FC = () => {
         <div className="wb-topbar-center">
           <div className="segmented">
             <button
+              type="button"
+              data-mode="dual_pdf"
               className={viewerMode === "dual_pdf" ? "active" : ""}
               onClick={() => setViewerMode("dual_pdf")}
+              title="左右同步浏览原文 PDF 与译文 PDF"
             >
               双栏同步 PDF
             </button>
             <button
+              type="button"
+              data-mode="bilingual_stream"
               className={viewerMode === "bilingual_stream" ? "active" : ""}
               onClick={() => setViewerMode("bilingual_stream")}
+              title="按段落对照浏览、搜索并精修译文"
             >
               流式双语校对
             </button>
             <button
-              className={viewerMode === "bilingual_pdf" ? "active" : ""}
+              type="button"
+              data-mode="bilingual_pdf"
+              className={[
+                viewerMode === "bilingual_pdf" ? "active" : "",
+                !activeJob?.artifacts?.bilingual_pdf?.available ? "unavailable" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
               onClick={() => setViewerMode("bilingual_pdf")}
-              disabled={!activeJob?.artifacts?.bilingual_pdf?.available}
+              title={
+                activeJob?.artifacts?.bilingual_pdf?.available
+                  ? "预览双语对照拼版 PDF（已就绪）"
+                  : activeJob
+                    ? "点击查看双语拼版 PDF 状态或按需生成"
+                    : "请先从左侧导入 PDF / arXiv 论文并完成翻译"
+              }
             >
+              {activeJob?.artifacts?.bilingual_pdf?.available && <span className="segmented-dot" />}
               双语拼版 PDF
             </button>
             <button
-              className={viewerMode === "bilingual_reflow_pdf" ? "active" : ""}
+              type="button"
+              data-mode="bilingual_reflow_pdf"
+              className={[
+                viewerMode === "bilingual_reflow_pdf" ? "active" : "",
+                !activeJob?.artifacts?.bilingual_reflow_pdf?.available ? "unavailable" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
               onClick={() => setViewerMode("bilingual_reflow_pdf")}
-              disabled={!activeJob?.artifacts?.bilingual_reflow_pdf?.available}
+              title={
+                activeJob?.artifacts?.bilingual_reflow_pdf?.available
+                  ? "预览单栏自动分页流式双语 PDF（已就绪）"
+                  : activeJob
+                    ? "点击查看流式双语 PDF 状态或按需生成"
+                    : "请先从左侧导入任意文档并完成翻译"
+              }
             >
+              {activeJob?.artifacts?.bilingual_reflow_pdf?.available && (
+                <span className="segmented-dot" />
+              )}
               流式双语 PDF
             </button>
           </div>
@@ -437,7 +508,8 @@ export const App: React.FC = () => {
               >
                 <FolderOpen size={14} />
               </button>
-              {activeJob.artifacts?.bilingual_html?.available && (
+              {(activeJob.artifacts?.bilingual_html?.available ||
+                activeJob.artifacts?.bilingual_html?.buildable) && (
                 <button
                   className="btn btn-sm"
                   onClick={() => void handleExportActive("bilingual_html")}
@@ -499,9 +571,18 @@ export const App: React.FC = () => {
           pages={pages}
           viewerMode={viewerMode}
           selectedBlockId={selectedBlockId}
+          buildingArtifactKind={buildingArtifactKind}
           onSelectBlock={(blk) => {
             setSelectedBlockId(blk.block_id);
             setShowInspector(true);
+          }}
+          onChangeViewerMode={setViewerMode}
+          onBuildArtifact={handleBuildArtifact}
+          onExportArtifact={handleExportActive}
+          onOpenGlossaryReview={() => setGlossaryOpen(true)}
+          onResumeJob={async (jid) => {
+            await resumeJob(jid);
+            await refreshJobs();
           }}
         />
 
