@@ -114,6 +114,10 @@ def create_vlm_client_from_config(
             target_lang=cfg.target_lang,
             ledger=ledger,
         )
+    same_provider = provider == cfg.provider.strip().lower()
+    is_auto_deepseek = provider == "deepseek" and (
+        not same_provider or not cfg.price_manual_override
+    )
     return OpenAICompatibleLLMClient(
         api_key=str(conn["api_key"]),
         base_url=str(conn["base_url"]),
@@ -127,9 +131,13 @@ def create_vlm_client_from_config(
         proxy=cfg.proxy,
         use_system_proxy=cfg.use_system_proxy,
         verify_ssl=cfg.verify_ssl,
-        price_per_million_input=cfg.price_per_million_input,
-        price_per_million_output=cfg.price_per_million_output,
-        price_currency=cfg.price_currency,
+        price_per_million_input=cfg.price_per_million_input if same_provider else 0.0,
+        price_per_million_output=cfg.price_per_million_output if same_provider else 0.0,
+        price_per_million_cached_input=(
+            cfg.price_per_million_cached_input if same_provider else None
+        ),
+        price_currency=cfg.price_currency if same_provider else "USD",
+        auto_deepseek_pricing=is_auto_deepseek,
         db=db,
         ledger=ledger,
     )

@@ -1888,3 +1888,373 @@ def test_tight_translated_blocks_never_graze_adjacent_preserved_url_block(tmp_pa
     assert "https://www.science.org/doi/10.1126/scirobotics.adu5257" in out_txt
     assert "View the article online" not in out_txt
     assert "Permissions" not in out_txt
+
+
+@pytest.mark.parametrize(
+    ("n_src", "n_tgt"),
+    [
+        (15, 14),  # Classic arXiv en->zh: original longer than translated
+        (5, 3),  # Multi-page excess on original side
+        (3, 5),  # Excess on translated side (e.g., zh->en / en->de)
+    ],
+)
+def test_bilingual_pdf_unequal_page_counts_all_layouts_links_and_toc(
+    tmp_path: Path,
+    n_src: int,
+    n_tgt: int,
+) -> None:
+    """build_bilingual_pdf handles unequal page counts cleanly across all 3 layouts."""
+    from app.tracks.pdf.renderer import update_bilingual_pdf_pages
+
+    src_pdf = tmp_path / f"src_{n_src}.pdf"
+    tgt_pdf = tmp_path / f"tgt_{n_tgt}.pdf"
+    tgt_notoc_pdf = tmp_path / f"tgt_notoc_{n_tgt}.pdf"
+
+    def _make_doc(path: Path, n_pages: int, prefix: str, *, include_toc: bool = True) -> None:
+        doc = pymupdf.open()
+        for i in range(n_pages):
+            pg = doc.new_page(width=420, height=560)
+            pg.insert_text((36, 54), f"{prefix}_PAGE_{i + 1}", fontsize=13)
+        # Page 0 -> last page internal GOTO link + external URI link
+        doc[0].insert_link(
+            {
+                "kind": pymupdf.LINK_GOTO,
+                "from": pymupdf.Rect(36, 70, 160, 92),
+                "page": n_pages - 1,
+                "to": pymupdf.Point(36, 54),
+            }
+        )
+        doc[0].insert_link(
+            {
+                "kind": pymupdf.LINK_URI,
+                "from": pymupdf.Rect(36, 100, 180, 120),
+                "uri": f"https://example.org/{prefix.lower()}",
+            }
+        )
+        if include_toc:
+            doc.set_toc(
+                [
+                    [1, f"{prefix} Start", 1],
+                    [2, f"{prefix} Middle", max(1, n_pages // 2)],
+                    [1, f"{prefix} End", n_pages],
+                ]
+            )
+        doc.save(str(path))
+        doc.close()
+
+    _make_doc(src_pdf, n_src, "ORIG", include_toc=True)
+    _make_doc(tgt_pdf, n_tgt, "TRAN", include_toc=True)
+    _make_doc(tgt_notoc_pdf, n_tgt, "TRAN", include_toc=False)
+
+    max_p = max(n_src, n_tgt)
+    for layout in ("side_by_side", "top_bottom", "interleaved"):
+        out_bi = tmp_path / f"bi_{n_src}_{n_tgt}_{layout}.pdf"
+        rep = build_bilingual_pdf(src_pdf, tgt_pdf, out_bi, layout=layout)
+        assert rep.warnings == []
+
+        expected_pages = max_p * 2 if layout == "interleaved" else max_p
+        with pymupdf.open(str(out_bi)) as d:
+            assert len(d) == expected_pages
+
+            # Verify last page preserves the longer document's excess content with blank counterpart
+            if layout == "interleaved":
+                last_src_txt = d[2 * (max_p - 1)].get_text()
+                last_tgt_txt = d[2 * (max_p - 1) + 1].get_text()
+                if n_src > n_tgt:
+                    assert f"ORIG_PAGE_{n_src}" in last_src_txt
+                    assert last_tgt_txt.strip() == ""
+                else:
+                    assert last_src_txt.strip() == ""
+                    assert f"TRAN_PAGE_{n_tgt}" in last_tgt_txt
+
+                # Verify cross-page GOTO links on page 0/1 point to each side's TRUE last page!
+                src_gotos = [lk for lk in d[0].get_links() if lk["kind"] == pymupdf.LINK_GOTO]
+                tgt_gotos = [lk for lk in d[1].get_links() if lk["kind"] == pymupdf.LINK_GOTO]
+                assert src_gotos[0]["page"] == 2 * (n_src - 1)
+                assert tgt_gotos[0]["page"] == 2 * (n_tgt - 1) + 1
+            else:
+                last_txt = d[max_p - 1].get_text()
+                if n_src > n_tgt:
+                    assert f"ORIG_PAGE_{n_src}" in last_txt
+                    assert "TRAN_PAGE_" not in last_txt
+                else:
+                    assert f"TRAN_PAGE_{n_tgt}" in last_txt
+                    assert "ORIG_PAGE_" not in last_txt
+
+                # Both sides' cross-page GOTO links on page 0 resolve to exact pages!
+                p0_gotos = sorted(
+                    lk["page"] for lk in d[0].get_links() if lk["kind"] == pymupdf.LINK_GOTO
+                )
+                assert p0_gotos == sorted([n_src - 1, n_tgt - 1])
+
+        lt = evaluate_links_and_toc(out_bi)
+        assert lt["integrity_ok"] is True
+        assert lt["toc_valid"] == 3
+        assert lt["toc_invalid"] == 0
+        assert lt["links_internal_broken"] == 0
+        assert lt["links_internal_valid"] == 2
+        assert lt["links_uri"] == 2
+
+        # Fallback TOC test: when translated PDF has NO TOC, original PDF's TOC (including its
+        # excess last page when n_src > n_tgt!) maps cleanly via src_page_map with 0 invalid!
+        out_notoc = tmp_path / f"bi_notoc_{n_src}_{n_tgt}_{layout}.pdf"
+        build_bilingual_pdf(src_pdf, tgt_notoc_pdf, out_notoc, layout=layout)
+        lt_fb = evaluate_links_and_toc(out_notoc)
+        assert lt_fb["integrity_ok"] is True
+        assert lt_fb["toc_valid"] == 3
+        assert lt_fb["toc_invalid"] == 0
+        assert lt_fb["links_internal_broken"] == 0
+
+    # Also verify update_bilingual_pdf_pages on unequal page counts falls back cleanly to rebuild
+    upd_path = tmp_path / f"bi_{n_src}_{n_tgt}_side_by_side.pdf"
+    upd_rep = update_bilingual_pdf_pages(
+        src_pdf, tgt_pdf, upd_path, [0], output_pdf_path=upd_path, layout="side_by_side"
+    )
+    assert upd_rep.pages_rendered == max_p
+    assert evaluate_links_and_toc(upd_path)["integrity_ok"] is True
+
+
+def test_bilingual_pdf_mixed_page_sizes_hyperref_named_dests_and_nan_guard(
+    tmp_path: Path,
+) -> None:
+    """Mixed Letter+A4 unequal PDFs with LINK_NAMED/TOC & NaN `to` coordinates stay 100% valid."""
+    from app.tracks.latex.compiler import (
+        compile_latex_with_self_healing,
+        compile_original_latex_project,
+        discover_texlive_toolchain,
+    )
+    from app.tracks.latex.loader import load_latex_project
+    from app.tracks.latex.parser import parse_latex_project
+    from app.tracks.pdf.renderer import _extract_finite_xy
+
+    # Guard against NaN / Inf destination coordinates
+    assert _extract_finite_xy((float("nan"), 12.0)) is None
+    assert _extract_finite_xy((10.0, float("inf"))) is None
+    assert _extract_finite_xy(pymupdf.Point(15.5, 25.25)) == (15.5, 25.25)
+
+    if not discover_texlive_toolchain().available:
+        pytest.skip("TeX Live toolchain not available")
+
+    orig_dir = tmp_path / "orig_letter_3p"
+    orig_dir.mkdir()
+    (orig_dir / "main.tex").write_text(
+        "\\pdfoutput=1\n"
+        "\\documentclass[letterpaper]{article}\n"
+        "\\usepackage{hyperref}\n"
+        "\\begin{document}\n"
+        "\\section{Intro}\\label{sec:intro}\n"
+        "See Section~\\ref{sec:method} and \\url{https://example.org/orig}.\n"
+        "\\newpage\n"
+        "\\section{Method}\\label{sec:method}\n"
+        "See Section~\\ref{sec:conc}.\n"
+        "\\newpage\n"
+        "\\section{Conclusion}\\label{sec:conc}\n"
+        "Back to Section~\\ref{sec:intro}.\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    tr_dir = tmp_path / "tr_a4_2p"
+    tr_dir.mkdir()
+    (tr_dir / "main.tex").write_text(
+        "\\documentclass[a4paper]{article}\n"
+        "\\usepackage{hyperref}\n"
+        "\\begin{document}\n"
+        "\\section{Intro}\\label{sec:intro}\n"
+        "See Section~\\ref{sec:method} and \\url{https://example.org/tr}.\n"
+        "\\newpage\n"
+        "\\section{Method}\\label{sec:method}\n"
+        "Back to Section~\\ref{sec:intro}.\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    orig_pdf = tmp_path / "orig_3p.pdf"
+    tr_pdf = tmp_path / "tr_2p.pdf"
+    r_orig = asyncio.run(compile_original_latex_project(load_latex_project(orig_dir), orig_pdf))
+    assert r_orig.success and r_orig.page_count == 3
+
+    parsed_tr = parse_latex_project(load_latex_project(tr_dir), source_lang="en", target_lang="zh")
+    for blk in parsed_tr.doc.iter_all_blocks():
+        if blk.translatable and blk.spans:
+            blk.apply_tagged_translation(
+                blk.to_tagged_text().tagged_text.replace("See", "参见").replace("Back to", "回到")
+            )
+    r_tr = asyncio.run(
+        compile_latex_with_self_healing(parsed_tr, tr_pdf, mode="translated", target_lang="zh")
+    )
+    assert r_tr.success and r_tr.page_count == 2
+
+    for layout in ("side_by_side", "interleaved", "top_bottom"):
+        out_bi = tmp_path / f"mixed_hyperref_{layout}.pdf"
+        rep = build_bilingual_pdf(orig_pdf, tr_pdf, out_bi, layout=layout)
+        assert rep.warnings == []
+        lt = evaluate_links_and_toc(out_bi)
+        assert lt["integrity_ok"] is True
+        assert lt["links_internal_broken"] == 0
+        assert lt["toc_invalid"] == 0
+        assert lt["links_internal_valid"] >= 5
+        assert lt["links_uri"] == 2
+
+
+def test_track_b_runin_caption_no_overlap_and_chart_inside_yolo_figure_not_table(
+    tmp_path: Path,
+) -> None:
+    """Track B merges 1em TeX run-in captions/paragraphs cleanly and rejects chart tables."""
+    from app.tracks.pdf.layout import LayoutRegion
+    from app.tracks.pdf.tables import detect_page_tables
+
+    pdf_path = tmp_path / "runin_and_chart.pdf"
+    doc = pymupdf.open()
+    pg = doc.new_page(width=612, height=792)
+
+    # 1. Full-width Figure 1 caption with a 9.5pt TeX run-in gap after "Figure 1."
+    pg.insert_text((58.0, 200.0), "Figure 1.", fontsize=9.0, fontname="hebo")
+    pg.insert_text(
+        (106.0, 200.0),
+        "Scene generation through evolving panoramic memory from photos.",
+        fontsize=9.0,
+        fontname="hebo",
+    )
+    pg.insert_text(
+        (58.0, 212.0),
+        "Subsequent generation jointly revises retained panoramas and synthesizes new views.",
+        fontsize=9.0,
+        fontname="helv",
+    )
+
+    # 2. Two-column body with a 9.5pt \paragraph{...} run-in gap inside col 1 and a 20pt gutter
+    pg.insert_text((58.0, 300.0), "Evaluation setting.", fontsize=9.5, fontname="hebo")
+    pg.insert_text((152.0, 300.0), "We evaluate on indoor scenes.", fontsize=9.5, fontname="helv")
+    pg.insert_text(
+        (58.0, 313.0), "All methods share identical cameras.", fontsize=9.5, fontname="helv"
+    )
+
+    pg.insert_text(
+        (317.0, 300.0), "Right column begins independently.", fontsize=9.5, fontname="helv"
+    )
+    pg.insert_text(
+        (317.0, 313.0), "Column gutter must never be bridged.", fontsize=9.5, fontname="helv"
+    )
+
+    # 3. Simulated matplotlib chart with horizontal gridlines & legend inside a YOLO figure box
+    sh = pg.new_shape()
+    for gy in (405, 430, 455, 480, 498):
+        sh.draw_line(pymupdf.Point(345, gy), pymupdf.Point(535, gy))
+    sh.finish(color=(0.6, 0.6, 0.6), width=0.6)
+    sh.commit()
+    pg.insert_text((360, 420), "4", fontsize=8.0, fontname="helv")
+    pg.insert_text((430, 420), "8", fontsize=8.0, fontname="helv")
+    pg.insert_text((420, 470), "Panoramic inputs", fontsize=8.0, fontname="helv")
+    pg.insert_text((420, 485), "Perspective inputs", fontsize=8.0, fontname="helv")
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # Verify table detector rejects chart gridlines inside a YOLO `figure` region
+    d_chk = pymupdf.open(str(pdf_path))
+    try:
+        from app.tracks.pdf.extractor import _extract_native_lines_and_tokens
+
+        _lines, tokens = _extract_native_lines_and_tokens(d_chk[0])
+        yolo_fig = [
+            LayoutRegion(
+                label="figure",
+                confidence=0.95,
+                bbox=BBox(x0=330, y0=390, x1=550, y1=515),
+            )
+        ]
+        tables_inside_fig = detect_page_tables(
+            d_chk[0],
+            page_index=0,
+            tokens=tokens,
+            yolo_regions=yolo_fig,
+        )
+        assert tables_inside_fig == []
+    finally:
+        d_chk.close()
+
+    # Verify extractor merges run-in caption & paragraph cleanly with ZERO overlapping blocks
+    ir = extract_pdf_to_ir(
+        pdf_path,
+        options=PdfExtractionOptions(source_lang="en", target_lang="zh", enable_yolo=False),
+    )
+    cap_blocks = [b for b in ir.blocks if "Figure 1." in b.plain_text()]
+    assert len(cap_blocks) == 1
+    assert "Scene generation" in cap_blocks[0].plain_text()
+    assert "Subsequent generation" in cap_blocks[0].plain_text()
+
+    eval_blocks = [b for b in ir.blocks if "Evaluation setting." in b.plain_text()]
+    assert len(eval_blocks) == 1
+    assert "We evaluate on indoor scenes." in eval_blocks[0].plain_text()
+    # Right column must stay strictly separate (never bridged across gutter!)
+    assert "Right column" not in eval_blocks[0].plain_text()
+
+    # Zero pairwise strong bbox overlaps among non-table blocks
+    text_boxes = [
+        b.anchors[0].bbox
+        for b in ir.blocks
+        if b.table is None and b.anchors and b.anchors[0].bbox is not None
+    ]
+    for i in range(len(text_boxes)):
+        for j in range(i + 1, len(text_boxes)):
+            a, b_box = text_boxes[i], text_boxes[j]
+            ix = max(0.0, min(a.x1, b_box.x1) - max(a.x0, b_box.x0))
+            iy = max(0.0, min(a.y1, b_box.y1) - max(a.y0, b_box.y0))
+            min_area = max(min(a.area, b_box.area), 1.0)
+            assert (ix * iy) / min_area < 0.25, f"Overlapping Track B blocks: {a} vs {b_box}"
+
+
+def test_reflow_wide_table_uses_landscape_page_and_restores_portrait(tmp_path: Path) -> None:
+    """Reflowable bilingual PDF puts wide tables (>=8 cols) on landscape and restores portrait."""
+    from app.ir.enums import TrackType
+    from app.ir.models import BlockNode, DocumentIR, DocumentMetadata, TableCell, TableGrid
+    from app.tracks.pdf.reflow import ReflowPdfOptions, render_bilingual_reflow_pdf
+
+    cells = []
+    for r in range(3):
+        for c in range(12):
+            txt = f"Col{c}" if r == 0 else f"{0.123 + c * 0.01:.3f}"
+            zh_txt = f"列{c}" if r == 0 else txt
+            cb = BlockNode(
+                block_id=f"c_{r}_{c}",
+                block_type=BlockType.PARAGRAPH,
+                spans=[InlineSpan(span_id=f"s_{r}_{c}", text=txt)],
+                translated_spans=[InlineSpan(span_id=f"t_{r}_{c}", text=zh_txt)],
+            )
+            cells.append(TableCell(row=r, col=c, is_header=(r == 0), blocks=[cb]))
+
+    doc_ir = DocumentIR(
+        doc_id="wide_tbl_test",
+        metadata=DocumentMetadata(
+            title="Wide Table Test", source_lang="en", target_lang="zh", track=TrackType.LATEX
+        ),
+        blocks=[
+            BlockNode(
+                block_id="b0",
+                block_type=BlockType.PARAGRAPH,
+                spans=[InlineSpan(span_id="s0", text="Introductory portrait paragraph.")],
+                translated_spans=[InlineSpan(span_id="t0", text="纵向引言段落。")],
+            ),
+            BlockNode(
+                block_id="b_tbl",
+                block_type=BlockType.TABLE,
+                table=TableGrid(num_rows=3, num_cols=12, cells=cells, is_three_line=True),
+                translatable=False,
+            ),
+            BlockNode(
+                block_id="b1",
+                block_type=BlockType.PARAGRAPH,
+                spans=[InlineSpan(span_id="s1", text="Trailing portrait paragraph.")],
+                translated_spans=[InlineSpan(span_id="t1", text="恢复纵向排版后的段落。")],
+            ),
+        ],
+    )
+    out_pdf = tmp_path / "wide_reflow.pdf"
+    rep = render_bilingual_reflow_pdf(
+        doc_ir, out_pdf, options=ReflowPdfOptions(source_lang="en", target_lang="zh")
+    )
+    assert rep.tables_rendered == 1
+    with pymupdf.open(str(out_pdf)) as d:
+        assert len(d) == 3
+        assert d[0].rect.width < d[0].rect.height  # Portrait intro
+        assert d[1].rect.width > d[1].rect.height  # Landscape wide table
+        assert d[2].rect.width < d[2].rect.height  # Restored portrait trailing prose

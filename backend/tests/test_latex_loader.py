@@ -10,12 +10,14 @@ import zipfile
 from pathlib import Path
 
 import httpx
+import pymupdf
 import pytest
 
 from app.tracks.latex.loader import (
     ArxivSourceError,
     LatexArchiveSecurityError,
     detect_main_tex,
+    download_arxiv_pdf,
     download_arxiv_source,
     is_arxiv_reference,
     load_latex_project,
@@ -241,3 +243,72 @@ def test_arxiv_html_url_and_cp1252_decoding(tmp_path: Path) -> None:
     assert sf.encoding == "cp1252"
     assert "\u201csmart quotes\u201d \u2014 now." in sf.content
     assert "\x93" not in sf.content
+
+
+async def test_download_arxiv_pdf_validation_export_fallback_and_errors(tmp_path: Path) -> None:
+    """download_arxiv_pdf validates %PDF- & readability, falls back to export, rejects junk."""
+    doc = pymupdf.open()
+    pg = doc.new_page(width=595, height=842)
+    pg.insert_text((72, 90), "Official arXiv PDF Sentinel", fontsize=14)
+    valid_pdf_bytes = doc.tobytes()
+    doc.close()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://arxiv.org/pdf/2305.12345.pdf":
+            return httpx.Response(200, content=valid_pdf_bytes)
+        if url == "https://arxiv.org/pdf/2305.77777.pdf":
+            return httpx.Response(
+                302, headers={"Location": "https://arxiv.org/pdf/2305.77777"}
+            )
+        if url == "https://arxiv.org/pdf/2305.77777":
+            return httpx.Response(200, content=valid_pdf_bytes)
+        if url == "https://arxiv.org/pdf/cs/0601001.pdf":
+            # Primary returns HTML captcha; secondary export.arxiv.org succeeds!
+            return httpx.Response(200, content=b"<!DOCTYPE html><html>Captcha</html>")
+        if url == "https://export.arxiv.org/pdf/cs/0601001.pdf":
+            return httpx.Response(200, content=valid_pdf_bytes)
+        if "2305.99991" in url:
+            # Truncated/corrupt PDF with %PDF- magic header must be rejected!
+            return httpx.Response(200, content=b"%PDF-1.7\ncorrupted-truncated-stream")
+        if "2305.99992" in url:
+            return httpx.Response(200, content=b"<html><body>Rate limited</body></html>")
+        return httpx.Response(404, content=b"Not Found")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        # 1. Explicit target file path
+        out_exact = tmp_path / "dl" / "2305.12345_original.pdf"
+        saved = await download_arxiv_pdf("2305.12345", out_exact, client=client)
+        assert saved == out_exact
+        assert saved.is_file()
+        assert saved.read_bytes().startswith(b"%PDF-")
+
+        # 2. Directory target + legacy ID + automatic fallback from HTML to export.arxiv.org
+        dl_dir = tmp_path / "dl_dir"
+        dl_dir.mkdir()
+        saved_legacy = await download_arxiv_pdf(
+            "https://arxiv.org/abs/cs/0601001", dl_dir, client=client
+        )
+        assert saved_legacy == dl_dir / "cs_0601001_original.pdf"
+        assert saved_legacy.is_file()
+
+        # 3. Corrupt truncated PDF rejected without leaving destination file behind
+        bad_corrupt = tmp_path / "dl" / "corrupt_original.pdf"
+        with pytest.raises(ArxivSourceError, match="Invalid or non-PDF"):
+            await download_arxiv_pdf("2305.99991", bad_corrupt, client=client)
+        assert not bad_corrupt.exists()
+
+        # 4. HTML response rejected
+        with pytest.raises(ArxivSourceError, match="Invalid or non-PDF"):
+            await download_arxiv_pdf("2305.99992", tmp_path / "dl" / "html.pdf", client=client)
+
+        # 5. 404 rejected
+        with pytest.raises(ArxivSourceError, match="404"):
+            await download_arxiv_pdf("2305.00000", tmp_path / "dl" / "404.pdf", client=client)
+
+        # 6. 302 redirect followed cleanly even on a default AsyncClient(follow_redirects=False)
+        out_redir = tmp_path / "dl" / "2305.77777_original.pdf"
+        saved_redir = await download_arxiv_pdf("2305.77777", out_redir, client=client)
+        assert saved_redir == out_redir
+        assert saved_redir.is_file()
+        assert saved_redir.read_bytes().startswith(b"%PDF-")

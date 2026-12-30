@@ -40,8 +40,8 @@ from app.api.security import (
 )
 from app.db.models import JobStatus
 from app.services.workbench import JobSubmissionOptions, WorkbenchService
+from app.services.workspace import JobBilingualLayout
 from app.tracks.latex.synctex import SyncTexIndex
-from app.tracks.pdf.renderer import BilingualLayout
 
 router = APIRouter(prefix="/api", tags=["jobs"])
 
@@ -130,7 +130,7 @@ async def submit_upload_job(
     domain: str = Form(default="auto"),
     pause_for_glossary_review: bool = Form(default=False),
     enable_critic: bool = Form(default=False),
-    bilingual_layout: BilingualLayout = Form(default="side_by_side"),
+    bilingual_layout: JobBilingualLayout = Form(default="side_by_side"),
     output_mode: str = Form(default="dual_pdf"),
     enable_yolo: bool = Form(default=True),
     enable_ocr: bool = Form(default=True),

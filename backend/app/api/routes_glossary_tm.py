@@ -32,6 +32,7 @@ from app.api.security import require_auth, require_read_auth
 from app.config import BUILTIN_CS_GLOSSARY_CSV, DEFAULT_LEGACY_GLOSSARY_CSV
 from app.db.database import utc_now_iso
 from app.languages import normalize_lang_code
+from app.runtime_paths import builtin_cs_glossary_csv
 from app.services.workbench import WorkbenchService
 
 router = APIRouter(prefix="/api", tags=["glossary-tm"])
@@ -241,18 +242,24 @@ async def import_legacy_cs_glossary(
 ) -> dict[str, Any]:
     """Import starter CS glossary (legacy v1 `cs_terms.csv` if present, else bundled seed CSV)."""
     cfg = wb.load_effective_config()
+    builtin_csv = builtin_cs_glossary_csv()
+    if not builtin_csv.is_file():
+        builtin_csv = BUILTIN_CS_GLOSSARY_CSV
     if body.use_builtin:
-        candidate_csv: str | Path = BUILTIN_CS_GLOSSARY_CSV
+        candidate_csv: str | Path = builtin_csv
     elif not cfg.legacy_glossary_csv.strip():
-        candidate_csv = BUILTIN_CS_GLOSSARY_CSV
+        candidate_csv = builtin_csv
     else:
         configured = Path(cfg.legacy_glossary_csv)
         if (
             not configured.is_file()
-            and configured == DEFAULT_LEGACY_GLOSSARY_CSV
-            and BUILTIN_CS_GLOSSARY_CSV.is_file()
+            and (
+                configured == DEFAULT_LEGACY_GLOSSARY_CSV
+                or configured.name == "seed_cs_terms.csv"
+            )
+            and builtin_csv.is_file()
         ):
-            candidate_csv = BUILTIN_CS_GLOSSARY_CSV
+            candidate_csv = builtin_csv
         else:
             candidate_csv = configured
     try:

@@ -19,7 +19,7 @@ export type TrackType =
   | "html"
   | "srt";
 
-export type BilingualLayout = "side_by_side" | "interleaved" | "top_bottom";
+export type BilingualLayout = "side_by_side" | "interleaved" | "top_bottom" | "latex_inline";
 
 export interface ArtifactRef {
   available: boolean;
@@ -90,6 +90,8 @@ export interface JobItem {
   title?: string;
   source_name?: string;
   arxiv_ref?: string | null;
+  arxiv_id?: string | null;
+  display_identifier?: string;
   bilingual_layout?: BilingualLayout;
   output_mode?: string;
   pause_for_glossary_review?: boolean;
@@ -201,6 +203,47 @@ export interface PageMeta {
   is_scanned: boolean;
 }
 
+export interface AlignedPageDim {
+  page_index: number;
+  width: number;
+  height: number;
+  rotation: number;
+}
+
+export interface AlignedPagePair {
+  orig_page: number;
+  tr_page: number;
+  orig_repeated: boolean;
+  tr_repeated: boolean;
+  similarity: number;
+  shared_landmarks: string[];
+}
+
+export interface BlockAlignment {
+  block_id: string;
+  block_type: string;
+  orig_page: number;
+  orig_bbox: BBox;
+  orig_y_ratio: number;
+  tr_page: number;
+  tr_bbox: BBox;
+  tr_y_ratio: number;
+  confidence: number;
+}
+
+export interface DocumentAlignment {
+  available: boolean;
+  version?: number;
+  orig_num_pages: number;
+  tr_num_pages: number;
+  orig_pages: AlignedPageDim[];
+  tr_pages: AlignedPageDim[];
+  orig_to_tr_page: number[];
+  tr_to_orig_page: number[];
+  bilingual_pairs: AlignedPagePair[];
+  block_alignments: Record<string, BlockAlignment>;
+}
+
 export interface BlocksInspectResponse {
   job_id: string;
   doc_id: string;
@@ -209,6 +252,7 @@ export interface BlocksInspectResponse {
   pages: PageMeta[];
   total_blocks: number;
   blocks: BlockInspectItem[];
+  alignment?: DocumentAlignment | null;
 }
 
 export interface PartialWritebackResult {
@@ -262,6 +306,18 @@ export interface TMMatchItem {
   entry: TMEntry;
 }
 
+export interface DeepSeekPricingSnapshot {
+  period: "off_peak" | "peak";
+  period_label: string;
+  input_price: number;
+  output_price: number;
+  cached_input_price: number;
+  currency: string;
+  beijing_time: string;
+  schedule_note: string;
+  concurrency_limit: number;
+}
+
 export interface AppConfigState {
   provider: string;
   api_key: string;
@@ -301,12 +357,23 @@ export interface AppConfigState {
   verify_ssl: boolean;
   price_per_million_input: number;
   price_per_million_output: number;
+  price_per_million_cached_input?: number | null;
   price_currency: string;
+  price_manual_override?: boolean;
+  pricing_auto?: boolean;
+  pricing_period?: "off_peak" | "peak" | null;
+  pricing_period_label?: string;
+  pricing_beijing_time?: string;
+  pricing_schedule_note?: string;
 }
 
 export interface ProviderPreset {
   base_url: string;
   model: string;
+  models?: string[];
+  locked_model?: boolean;
+  allow_custom_model?: boolean;
+  currency?: string;
   api_key_env: string;
   base_url_env: string;
   model_env: string;

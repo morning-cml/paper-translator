@@ -541,6 +541,48 @@ _SHORT_METRIC_TOKEN_RE = re.compile(
 )
 _BARE_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 _TABLE_ACRONYM_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-/+._]{0,11}$")
+_TABLE_CAMEL_IDENT_RE = re.compile(
+    r"^(?:[A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9+\-._/]*|"
+    r"[A-Z]{2,}[a-z]+[A-Z0-9][A-Za-z0-9+\-._/]*|"
+    r"[A-Z]{2,}-[A-Z][a-z][A-Za-z0-9+\-._/]*)$"
+)
+_TABLE_ALNUM_CODE_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9][A-Za-z0-9+\-._/]*$")
+_TABLE_VERSION_TOK_RE = re.compile(r"^(?:v?\d+(?:\.\d+)*|\([A-Z0-9\-/+]{1,8}\))$")
+_TABLE_PROPER_CITED_NAME_RE = re.compile(
+    r"^[A-Z][A-Za-z0-9+\-._/]*(?:\s+(?:[A-Z][A-Za-z0-9+\-._/]*|v?\d+(?:\.\d+)*|\([A-Z0-9\-/+]{1,8}\))){0,2}$"
+)
+_TABLE_GENERIC_LABEL_WORDS: frozenset[str] = frozenset(
+    {
+        "ours",
+        "baseline",
+        "baselines",
+        "method",
+        "methods",
+        "model",
+        "models",
+        "human",
+        "random",
+        "average",
+        "mean",
+        "total",
+        "other",
+        "proposed",
+        "oracle",
+        "target",
+        "source",
+        "input",
+        "output",
+        "full",
+        "none",
+    }
+)
+_MAKETITLE_HOOK_RE = re.compile(
+    r"\\(?:g@addto@macro|appto|gappto|xappto|preto|addto)\s*"
+    r"(?:\{\s*\\@maketitle\s*\}|\\@maketitle)\s*\{"
+)
+_PREAMBLE_INCLUDE_RE = re.compile(
+    r"\\(?:input|include|subfile)\s*\{\s*([^}\r\n]+?)\s*\}"
+)
 _FOOTNOTE_MACROS: frozenset[str] = frozenset({"footnote", "footnotetext"})
 _DEF_SKIP_MACROS: frozenset[str] = frozenset(
     {
@@ -1023,6 +1065,40 @@ def _clean_plain_latex_chars(chars: str) -> str:
     return text
 
 
+def _is_non_translatable_table_identifier(spans: list[InlineSpan], visible: str) -> bool:
+    """Detect technical model/method/benchmark/metric identifiers in table cells."""
+    if _TABLE_ACRONYM_CODE_RE.match(visible):
+        return True
+    tokens = [tok.strip(",;:") for tok in visible.split() if tok.strip(",;:")]
+    if not tokens:
+        return True
+
+    has_tech_ident = False
+    all_ident_or_ver = True
+    for tok in tokens:
+        if (
+            _TABLE_CAMEL_IDENT_RE.match(tok)
+            or _TABLE_ALNUM_CODE_RE.match(tok)
+            or _TABLE_ACRONYM_CODE_RE.match(tok)
+        ):
+            has_tech_ident = True
+        elif _TABLE_VERSION_TOK_RE.match(tok):
+            continue
+        else:
+            all_ident_or_ver = False
+            break
+    if has_tech_ident and all_ident_or_ver:
+        return True
+
+    # A cited proper-noun baseline cell like `Argus~\cite{li2026argus}` or `Lyra 2~\cite{...}`
+    has_cite = any(sp.kind == SpanKind.CITE_ANCHOR for sp in spans)
+    return bool(
+        has_cite
+        and _TABLE_PROPER_CITED_NAME_RE.match(visible)
+        and all(t.lower() not in _TABLE_GENERIC_LABEL_WORDS for t in tokens)
+    )
+
+
 def _is_meaningful_prose_spans(spans: list[InlineSpan], *, in_table_cell: bool = False) -> bool:
     visible = "".join(
         sp.text for sp in spans if sp.kind in {SpanKind.TEXT, SpanKind.LINK} and sp.translatable
@@ -1037,7 +1113,7 @@ def _is_meaningful_prose_spans(spans: list[InlineSpan], *, in_table_cell: bool =
         return False
     if _SHORT_METRIC_TOKEN_RE.match(visible):
         return False
-    return not (in_table_cell and _TABLE_ACRONYM_CODE_RE.match(visible))
+    return not (in_table_cell and _is_non_translatable_table_identifier(spans, visible))
 
 
 def _scan_balanced_braces(text: str, open_pos: int) -> int | None:
@@ -2405,6 +2481,41 @@ def _extract_preamble_metadata(
                             state.authors.append(name)
         idx += 1
 
+    # Extract teaser figures/captions attached to \@maketitle in the preamble
+    # (e.g. `\g@addto@macro\@maketitle{\vspace{-13.5pt}\input{fig/teaser}}`).
+    cleaned_pre = strip_latex_comments(preamble)
+    for m_hook in _MAKETITLE_HOOK_RE.finditer(cleaned_pre):
+        open_brace = m_hook.end() - 1
+        close_brace = _scan_balanced_braces(cleaned_pre, open_brace)
+        if close_brace is None or close_brace <= open_brace:
+            continue
+        hook_inner_s = open_brace + 1
+        hook_inner_e = close_brace
+        hook_body = cleaned_pre[hook_inner_s:hook_inner_e]
+        for m_inc in _PREAMBLE_INCLUDE_RE.finditer(hook_body):
+            raw_target = m_inc.group(1)
+            resolved = _resolve_include_target(
+                state.project.root_path,
+                file_path,
+                raw_target,
+            )
+            if (
+                resolved is not None
+                and resolved in state.project.source_files
+                and not resolved.lower().endswith(".bbl")
+                and resolved not in state.active_files
+            ):
+                _parse_single_file(resolved, state, is_main=False)
+        if "\\caption" in hook_body:
+            hook_nodes = _walk_subrange(state.context_db, full_source, hook_inner_s, hook_inner_e)
+            _scan_captions_only(
+                hook_nodes,
+                file_path=file_path,
+                source=full_source,
+                state=state,
+                is_in_preamble=True,
+            )
+
 
 def _scan_captions_only(
     nodes: list[Any],
@@ -2412,6 +2523,7 @@ def _scan_captions_only(
     file_path: str,
     source: str,
     state: _ParserState,
+    is_in_preamble: bool = False,
 ) -> str | None:
     """Recursively find and extract only ``\\caption`` macros inside protected algorithm floats."""
     found_cap_id: str | None = None
@@ -2429,6 +2541,7 @@ def _scan_captions_only(
                     slot_kind="macro_arg",
                     char_bounds=(inner_s, inner_e),
                     command_name=node.macroname,
+                    is_in_preamble=is_in_preamble,
                 )
                 if blk is not None and found_cap_id is None:
                     found_cap_id = blk.block_id
@@ -2442,6 +2555,7 @@ def _scan_captions_only(
                 file_path=file_path,
                 source=source,
                 state=state,
+                is_in_preamble=is_in_preamble,
             )
             if found_cap_id is None:
                 found_cap_id = sub_id

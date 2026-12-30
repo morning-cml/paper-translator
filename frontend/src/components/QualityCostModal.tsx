@@ -2,12 +2,21 @@ import React, { useEffect, useState } from "react";
 import { Activity, RefreshCw, X } from "lucide-react";
 import { fetchLedgerSummary } from "../api";
 import type { JobItem, TokenLedgerEntry, TokenUsageSummary } from "../types";
+import { getJobDisplayInfo } from "../utils/jobDisplay";
 
 interface QualityCostModalProps {
   open: boolean;
   activeJob: JobItem | null;
   onClose: () => void;
   onRetryFailed: (jobId: string) => Promise<void>;
+}
+
+function currencySymbol(currency?: string): string {
+  const code = (currency || "USD").toUpperCase();
+  if (code === "CNY" || code === "RMB") return "¥";
+  if (code === "EUR") return "€";
+  if (code === "USD") return "$";
+  return `${code} `;
 }
 
 export const QualityCostModal: React.FC<QualityCostModalProps> = ({
@@ -36,6 +45,15 @@ export const QualityCostModal: React.FC<QualityCostModalProps> = ({
     });
   }, [open, scope, activeJob?.job_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const qa = activeJob?.qa_summary;
@@ -43,7 +61,7 @@ export const QualityCostModal: React.FC<QualityCostModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-panel" data-modal="quality" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <Activity size={16} color="#2f54eb" />
@@ -81,7 +99,7 @@ export const QualityCostModal: React.FC<QualityCostModalProps> = ({
               }}
             >
               <div>
-                <strong>当前文档质量自检 ({activeJob.title || activeJob.source_name})</strong>
+                <strong>当前文档质量自检 ({getJobDisplayInfo(activeJob).compactLabel})</strong>
                 <div style={{ marginTop: 4, fontSize: 12, color: "var(--text-secondary)" }}>
                   可译段 {qa.total_translatable} · 已译 {qa.translated_blocks} · 通过{" "}
                   {qa.passed_blocks} ({Math.round(qa.pass_rate * 100)}%) · 告警 {qa.warning_blocks} ·
@@ -122,10 +140,18 @@ export const QualityCostModal: React.FC<QualityCostModalProps> = ({
                   {summary.prompt_tokens.toLocaleString()} /{" "}
                   {summary.completion_tokens.toLocaleString()}
                 </div>
+                {summary.cached_tokens > 0 && (
+                  <div style={{ fontSize: 11, color: "var(--emerald)", marginTop: 2 }}>
+                    缓存命中: {summary.cached_tokens.toLocaleString()}
+                  </div>
+                )}
               </div>
               <div className="stat-card">
                 <div className="stat-label">估算费用 ({summary.currency})</div>
-                <div className="stat-value">${summary.total_cost.toFixed(4)}</div>
+                <div className="stat-value">
+                  {currencySymbol(summary.currency)}
+                  {summary.total_cost.toFixed(4)}
+                </div>
               </div>
             </div>
           )}
@@ -152,7 +178,10 @@ export const QualityCostModal: React.FC<QualityCostModalProps> = ({
                       <td>{info.calls}</td>
                       <td>{info.prompt_tokens.toLocaleString()}</td>
                       <td>{info.completion_tokens.toLocaleString()}</td>
-                      <td>${info.cost.toFixed(5)}</td>
+                      <td>
+                        {currencySymbol(summary.currency)}
+                        {info.cost.toFixed(5)}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -193,7 +222,10 @@ export const QualityCostModal: React.FC<QualityCostModalProps> = ({
                           {e.prompt_tokens} / {e.completion_tokens}
                         </td>
                         <td>{Math.round(e.latency_ms)} ms</td>
-                        <td>${e.cost_usd.toFixed(5)}</td>
+                        <td>
+                          {currencySymbol(e.currency)}
+                          {e.cost_usd.toFixed(5)}
+                        </td>
                       </tr>
                     ))
                 )}

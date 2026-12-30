@@ -40,14 +40,19 @@ from app.config import (
     resolve_default_glossary_csv,
 )
 from app.db.database import WorkbenchDB
+from app.runtime_paths import (
+    builtin_cs_glossary_csv,
+    user_data_dir,
+)
+from app.runtime_paths import frontend_dist_dir as default_frontend_dist_dir
 from app.services.events import EventBus
 from app.services.workbench import LLMClientFactory, WorkbenchService
 from app.services.workspace import WorkbenchWorkspace
 from app.tracks.pdf.fonts import FontFallbackEngine
 
 APP_VERSION = "2.0.0"
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_FRONTEND_DIST = _REPO_ROOT / "frontend" / "dist"
+DEFAULT_FRONTEND_DIST = default_frontend_dist_dir()
+_UNSET: Any = object()
 
 
 def _inject_token_meta(index_html: str, token: str) -> str:
@@ -61,9 +66,9 @@ def _inject_token_meta(index_html: str, token: str) -> str:
 
 def create_app(
     *,
-    data_dir: str | Path = "data",
+    data_dir: str | Path | None = None,
     db_path: str | Path | None = None,
-    frontend_dist_dir: str | Path | None = DEFAULT_FRONTEND_DIST,
+    frontend_dist_dir: str | Path | None = _UNSET,
     auth_token: str | None = None,
     port: int = 8765,
     extra_allowed_hosts: Sequence[str] = (),
@@ -76,7 +81,8 @@ def create_app(
     start_worker: bool = True,
 ) -> FastAPI:
     """Create a configured, self-contained FastAPI workbench application instance."""
-    workspace = WorkbenchWorkspace(data_dir)
+    resolved_data_dir = user_data_dir() if data_dir is None else Path(data_dir)
+    workspace = WorkbenchWorkspace(resolved_data_dir)
     resolved_db_path = (
         Path(db_path) if db_path is not None else (workspace.data_dir / "workbench.db")
     )
@@ -85,6 +91,7 @@ def create_app(
     exact_readonly: list[Path] = []
     seen_readonly: set[Path] = set()
     for candidate_csv in (
+        builtin_cs_glossary_csv(),
         BUILTIN_CS_GLOSSARY_CSV,
         resolve_default_glossary_csv(),
         DEFAULT_LEGACY_GLOSSARY_CSV,
@@ -107,7 +114,9 @@ def create_app(
         extra_allowed_hosts=extra_allowed_hosts,
     )
     event_bus = EventBus()
-    resolved_cfg_path = Path(config_path) if config_path is not None else None
+    resolved_cfg_path = (
+        Path(config_path) if config_path is not None else (workspace.data_dir / "config.json")
+    )
     workbench = WorkbenchService(
         db=db,
         workspace=workspace,
@@ -120,7 +129,12 @@ def create_app(
         config_path=resolved_cfg_path,
     )
 
-    dist_dir = Path(frontend_dist_dir).resolve() if frontend_dist_dir is not None else None
+    if frontend_dist_dir is _UNSET:
+        dist_dir: Path | None = default_frontend_dist_dir().resolve()
+    elif frontend_dist_dir is not None:
+        dist_dir = Path(frontend_dist_dir).resolve()
+    else:
+        dist_dir = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

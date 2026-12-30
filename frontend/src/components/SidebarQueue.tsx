@@ -9,8 +9,9 @@ import {
   Trash2,
   BookOpenCheck,
 } from "lucide-react";
-import type { BilingualLayout, JobItem, LanguageOption } from "../types";
+import type { JobItem, LanguageOption } from "../types";
 import type { SubmitOptions } from "../api";
+import { getJobDisplayInfo } from "../utils/jobDisplay";
 
 interface SidebarQueueProps {
   jobs: JobItem[];
@@ -76,7 +77,6 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
   const [sourceLang, setSourceLang] = useState(defaultSourceLang || "auto");
   const [targetLang, setTargetLang] = useState(defaultTargetLang || "zh");
   const [domain, setDomain] = useState("auto");
-  const [bilingualLayout, setBilingualLayout] = useState<BilingualLayout>("side_by_side");
   const [pauseGlossary, setPauseGlossary] = useState(defaultPauseGlossary);
   const [enableCritic, setEnableCritic] = useState(defaultEnableCritic);
   const [enableVlm, setEnableVlm] = useState(defaultEnableVlm);
@@ -125,7 +125,6 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
     pause_for_glossary_review: pauseGlossary,
     enable_critic: enableCritic,
     enable_vlm: enableVlm,
-    bilingual_layout: bilingualLayout,
   };
 
   async function handleFiles(files: FileList | null): Promise<void> {
@@ -240,6 +239,7 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
 
           <select
             className="field-select"
+            style={{ gridColumn: "1 / -1" }}
             value={domain}
             onChange={(e) => setDomain(e.target.value)}
             title="学科领域"
@@ -249,17 +249,6 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
             <option value="physics">物理 / 数学</option>
             <option value="biomedicine">生物医学</option>
             <option value="general">通用学术</option>
-          </select>
-
-          <select
-            className="field-select"
-            value={bilingualLayout}
-            onChange={(e) => setBilingualLayout(e.target.value as BilingualLayout)}
-            title="双语对照版式"
-          >
-            <option value="side_by_side">对照: 左右并排</option>
-            <option value="interleaved">对照: 前后交替页</option>
-            <option value="top_bottom">对照: 上下对照</option>
           </select>
 
           <div className="checkbox-row">
@@ -320,6 +309,7 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
                   ? 100
                   : 0;
             const isSelected = job.job_id === selectedJobId;
+            const display = getJobDisplayInfo(job);
             return (
               <div
                 key={job.job_id}
@@ -327,11 +317,20 @@ export const SidebarQueue: React.FC<SidebarQueueProps> = ({
                 onClick={() => onSelectJob(job.job_id)}
               >
                 <div className="job-card-top">
-                  <div className="job-title" title={job.title || job.source_name || job.job_id}>
-                    {job.title || job.source_name || job.job_id}
+                  <div className="job-title" title={display.fullTooltip}>
+                    {display.primaryTitle}
                   </div>
                   <span className={st.cls}>{st.text}</span>
                 </div>
+
+                {display.secondaryIdentifier && (
+                  <div
+                    className={`job-identifier${display.isArxiv ? " is-arxiv" : ""}`}
+                    title={display.identifier}
+                  >
+                    {display.secondaryIdentifier}
+                  </div>
+                )}
 
                 <div className="job-meta">
                   <span>{(job.track || "pdf").toUpperCase()}</span>

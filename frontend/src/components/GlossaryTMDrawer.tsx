@@ -23,6 +23,7 @@ import {
   upsertGlossaryTerm,
 } from "../api";
 import type { GlossaryEntry, JobItem, LanguageOption, TMMatchItem } from "../types";
+import { getJobDisplayInfo } from "../utils/jobDisplay";
 
 interface GlossaryTMDrawerProps {
   open: boolean;
@@ -123,6 +124,15 @@ export const GlossaryTMDrawer: React.FC<GlossaryTMDrawerProps> = ({
     }
   }, [open, tab, sourceLang, targetLang, domain, docOnly]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   async function handleAddTerm(e: React.FormEvent): Promise<void> {
@@ -212,7 +222,7 @@ export const GlossaryTMDrawer: React.FC<GlossaryTMDrawerProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-panel" data-modal="glossary" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <Database size={16} color="#2f54eb" />
@@ -240,7 +250,7 @@ export const GlossaryTMDrawer: React.FC<GlossaryTMDrawerProps> = ({
               <div>
                 <strong>先审后译 · 术语表待确认</strong>
                 <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-                  任务「{activeJob.title || activeJob.source_name}」已提取全文术语。您可以在下方增删、修改或锁定术语，确认后立即开始正文翻译。
+                  任务「{getJobDisplayInfo(activeJob).compactLabel}」已提取全文术语。您可以在下方增删、修改或锁定术语，确认后立即开始正文翻译。
                 </div>
               </div>
               <button

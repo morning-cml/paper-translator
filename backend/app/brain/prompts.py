@@ -8,13 +8,17 @@ from .languages import source_prompt_name, target_prompt_name
 
 # Bump PROMPT_VERSION whenever translation instructions change materially
 # (participates directly in SQLite Translation Memory cache keys, #22).
-PROMPT_VERSION = "v2.1"
+PROMPT_VERSION = "v2.2"
 
 INLINE_TAG_PROTOCOL_RULES = (
     "Inline tag protocol (STRICT):\n"
     "- Preserve every XML-like inline tag (`<b>`, `<i>`, `<code>`, `<sup>`, `<sub>`, `<s>`, "
     "`<link>`, `<cite>`, `<fn>`, `<m/>`, `<cmd/>`) and its exact `id` attribute.\n"
     "- Never drop, duplicate, rename, nest, or invent tag IDs.\n"
+    "- When natural target-language word order moves a tag earlier or later in the sentence, "
+    "ALWAYS keep that tag's ORIGINAL `id` number attached to its original tag type—NEVER "
+    "renumber tag IDs sequentially (e.g., if `<cite id=\"3\"/>` moves before `<cmd id=\"2\"/>`, "
+    "keep `<cite id=\"3\"/>` before `<cmd id=\"2\"/>`).\n"
     "- Keep self-closing tags like `<m id=\"1\"/>` self-closing with no inner text.\n"
     "- Keep the exact text inside protected tags (`<cite id=\"...\">...</cite>`, "
     "`<fn id=\"...\">...</fn>`, `<cmd id=\"...\">...</cmd>`) completely unchanged.\n"
@@ -45,8 +49,10 @@ def build_translation_system_prompt(
             "Core rules:\n"
             "1. Produce accurate, fluent, publication-grade academic prose.\n"
             "2. Preserve numbers, mathematical expressions, variable symbols, URLs, "
-            "code identifiers, and established abbreviations (e.g., CNN, GPU, LLM, SOTA, "
-            "arXiv) accurately.\n"
+            "code identifiers, model/method/benchmark proper names (e.g., ResNet, ScanNet++), "
+            "and established abbreviations (e.g., CNN, GPU, LLM, SOTA, PSNR, SSIM, AbsRel, "
+            "arXiv) verbatim and concisely—do NOT transliterate model names or append verbose "
+            "parenthetical explanations inside compact table cells.\n"
             "3. Do not translate author names, affiliations, or bibliographic reference titles.\n"
             "4. Output ONLY the translation itself—no preface, explanation, commentary, or notes.\n"
             "5. Strictly follow the supplied terminology glossary when terms appear."

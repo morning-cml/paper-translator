@@ -1,29 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Activity,
-  BookOpen,
-  Download,
-  FolderOpen,
-  KeyRound,
-  Settings,
-} from "lucide-react";
+import { Activity, BookOpen, Download, KeyRound, Settings } from "lucide-react";
 import {
   approveGlossary,
-  buildJobArtifact,
   cancelJob,
   checkAuthStatus,
   deleteJob,
   editJobBlock,
-  exportJobArtifact,
   fetchConfig,
   fetchJobBlocks,
   fetchJobs,
   getWorkbenchToken,
   pauseJob,
   resumeJob,
-  retranslateJobBlock,
   retryFailedBlocks,
-  revealJobArtifact,
   saveConfig,
   submitArxivJob,
   subscribeEvents,
@@ -32,16 +21,18 @@ import {
   uploadDocumentJob,
   type SubmitOptions,
 } from "./api";
-import { BlockInspector } from "./components/BlockInspector";
 import { DualPaneViewer, type ViewerMode } from "./components/DualPaneViewer";
+import { ExportPage } from "./components/ExportPage";
 import { GlossaryTMDrawer } from "./components/GlossaryTMDrawer";
 import { QualityCostModal } from "./components/QualityCostModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { SidebarQueue } from "./components/SidebarQueue";
+import { getJobDisplayInfo } from "./utils/jobDisplay";
 import type {
   AppConfigState,
-  BilingualLayout,
   BlockInspectItem,
+  DeepSeekPricingSnapshot,
+  DocumentAlignment,
   JobItem,
   LanguageOption,
   PageMeta,
@@ -66,23 +57,28 @@ export const App: React.FC = () => {
   const [unlockError, setUnlockError] = useState("");
 
   const [jobs, setJobs] = useState<JobItem[]>([]);
+  const jobsReqSeqRef = useRef(0);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const selectedJobIdRef = useRef<string | null>(null);
   selectedJobIdRef.current = selectedJobId;
   const [blocks, setBlocks] = useState<BlockInspectItem[]>([]);
+  const [blocksJobId, setBlocksJobId] = useState<string | null>(null);
+  const [blocksLoading, setBlocksLoading] = useState(false);
+  const blocksReqSeqRef = useRef(0);
   const [pages, setPages] = useState<PageMeta[]>([]);
+  const [alignment, setAlignment] = useState<DocumentAlignment | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
-  const [showInspector, setShowInspector] = useState(true);
   const [viewerMode, setViewerMode] = useState<ViewerMode>("dual_pdf");
-  const [buildingArtifactKind, setBuildingArtifactKind] = useState<string | null>(null);
 
   const [config, setConfig] = useState<AppConfigState | null>(null);
+  const [deepseekPricing, setDeepseekPricing] = useState<DeepSeekPricingSnapshot | null>(null);
   const [providers, setProviders] = useState<Record<string, ProviderPreset>>({});
   const [languages, setLanguages] = useState<LanguageOption[]>(DEFAULT_LANGUAGES);
 
   const [glossaryOpen, setGlossaryOpen] = useState(false);
   const [qualityOpen, setQualityOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -95,9 +91,23 @@ export const App: React.FC = () => {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const refreshConfig = useCallback(async () => {
+    try {
+      const res = await fetchConfig();
+      setConfig(res.config);
+      setDeepseekPricing(res.deepseek_pricing ?? null);
+      setProviders(res.providers);
+      if (res.languages.length > 0) setLanguages(res.languages);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
   const refreshJobs = useCallback(async () => {
+    const reqSeq = ++jobsReqSeqRef.current;
     try {
       const list = await fetchJobs();
+      if (jobsReqSeqRef.current !== reqSeq) return;
       setJobs(list);
       setSelectedJobId((prev) => {
         if (prev && list.some((j) => j.job_id === prev)) return prev;
@@ -109,13 +119,25 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshBlocks = useCallback(async (jobId: string) => {
+    const reqSeq = ++blocksReqSeqRef.current;
+    setBlocksLoading(true);
     try {
       const res = await fetchJobBlocks(jobId);
+      if (blocksReqSeqRef.current !== reqSeq || selectedJobIdRef.current !== jobId) return;
       setBlocks(res.blocks);
       setPages(res.pages);
+      setAlignment(res.alignment ?? null);
+      setBlocksJobId(jobId);
     } catch {
+      if (blocksReqSeqRef.current !== reqSeq || selectedJobIdRef.current !== jobId) return;
       setBlocks([]);
       setPages([]);
+      setAlignment(null);
+      setBlocksJobId(jobId);
+    } finally {
+      if (blocksReqSeqRef.current === reqSeq) {
+        setBlocksLoading(false);
+      }
     }
   }, []);
 
@@ -135,13 +157,7 @@ export const App: React.FC = () => {
   // Initial load + live SSE subscription when authenticated
   useEffect(() => {
     if (!authenticated) return;
-    void fetchConfig()
-      .then((res) => {
-        setConfig(res.config);
-        setProviders(res.providers);
-        if (res.languages.length > 0) setLanguages(res.languages);
-      })
-      .catch(() => {});
+    void refreshConfig();
     void refreshJobs();
 
     const unsub = subscribeEvents((ev) => {
@@ -174,27 +190,52 @@ export const App: React.FC = () => {
       }
     });
     return unsub;
-  }, [authenticated, refreshJobs, refreshBlocks, showToast]);
+  }, [authenticated, refreshConfig, refreshJobs, refreshBlocks, showToast]);
+
+  // Refresh live time-based pricing whenever Settings opens
+  useEffect(() => {
+    if (authenticated && settingsOpen) {
+      void refreshConfig();
+    }
+  }, [authenticated, settingsOpen, refreshConfig]);
+
+  // Refresh artifact availability from disk whenever Export & Preview page opens
+  useEffect(() => {
+    if (authenticated && exportOpen) {
+      void refreshJobs();
+    }
+  }, [authenticated, exportOpen, refreshJobs]);
 
   const activeJob = useMemo(
     () => jobs.find((j) => j.job_id === selectedJobId) ?? null,
     [jobs, selectedJobId]
   );
 
+  // Leave Export page cleanly if active job is removed
+  useEffect(() => {
+    if (exportOpen && !activeJob) {
+      setExportOpen(false);
+    }
+  }, [exportOpen, activeJob]);
+
   // Load blocks whenever active job changes or finishes/updates artifact version
   useEffect(() => {
     if (!authenticated || !selectedJobId) {
+      blocksReqSeqRef.current += 1;
       setBlocks([]);
       setPages([]);
+      setAlignment(null);
+      setBlocksJobId(null);
+      setBlocksLoading(false);
       return;
     }
+    if (blocksJobId !== selectedJobId) {
+      setBlocks([]);
+      setPages([]);
+      setAlignment(null);
+    }
     void refreshBlocks(selectedJobId);
-  }, [authenticated, selectedJobId, activeJob?.artifact_version, activeJob?.status, refreshBlocks]);
-
-  const selectedBlock = useMemo(
-    () => blocks.find((b) => b.block_id === selectedBlockId) ?? null,
-    [blocks, selectedBlockId]
-  );
+  }, [authenticated, selectedJobId, activeJob?.artifact_version, activeJob?.status, refreshBlocks]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function handleUnlock(e: React.FormEvent): Promise<void> {
     e.preventDefault();
@@ -239,8 +280,8 @@ export const App: React.FC = () => {
       note: string;
       rerender: boolean;
     }
-  ): Promise<PartialWritebackResult | null> {
-    if (!selectedJobId) return null;
+  ): Promise<{ ok: boolean; writeback: PartialWritebackResult | null }> {
+    if (!selectedJobId) return { ok: false, writeback: null };
     try {
       const res = await editJobBlock(selectedJobId, blockId, payload);
       setBlocks((prev) => prev.map((b) => (b.block_id === blockId ? res.block : b)));
@@ -250,32 +291,10 @@ export const App: React.FC = () => {
           ? `段落已锁定并局部回写完成 (${res.writeback.render_time_ms} ms)`
           : "段落已保存"
       );
-      return res.writeback;
+      return { ok: true, writeback: res.writeback };
     } catch (err) {
       showToast(err instanceof Error ? err.message : "保存失败");
-      return null;
-    }
-  }
-
-  async function handleRetranslateBlock(
-    blockId: string,
-    payload: {
-      model?: string | null;
-      instruction: string;
-      lock_after: boolean;
-      rerender: boolean;
-    }
-  ): Promise<PartialWritebackResult | null> {
-    if (!selectedJobId) return null;
-    try {
-      const res = await retranslateJobBlock(selectedJobId, blockId, payload);
-      setBlocks((prev) => prev.map((b) => (b.block_id === blockId ? res.block : b)));
-      await refreshJobs();
-      showToast(`已使用 ${res.model} 重译并局部回写`);
-      return res.writeback;
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "重译失败");
-      return null;
+      return { ok: false, writeback: null };
     }
   }
 
@@ -289,79 +308,6 @@ export const App: React.FC = () => {
       showToast("已解除段落锁定");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "解锁失败");
-    }
-  }
-
-  async function handleBuildArtifact(
-    artifactKind: "bilingual_pdf" | "bilingual_reflow_pdf",
-    bilingualLayout?: BilingualLayout
-  ): Promise<void> {
-    if (!activeJob) return;
-    setBuildingArtifactKind(artifactKind);
-    try {
-      const res = await buildJobArtifact(activeJob.job_id, {
-        artifact_kind: artifactKind,
-        bilingual_layout: bilingualLayout,
-      });
-      setJobs((prev) => prev.map((j) => (j.job_id === res.job.job_id ? res.job : j)));
-      const label = artifactKind === "bilingual_pdf" ? "双语拼版 PDF" : "流式双语 PDF";
-      showToast(
-        bilingualLayout
-          ? `已切换为 ${bilingualLayout} 版式并重新生成${label}`
-          : `已生成${label}`
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "生成 PDF 失败");
-    } finally {
-      setBuildingArtifactKind(null);
-    }
-  }
-
-  function resolveActiveArtifactKind(job: JobItem, mode: ViewerMode): string {
-    const biPdfReady = Boolean(
-      job.artifacts?.bilingual_pdf?.available || job.artifacts?.bilingual_pdf?.buildable
-    );
-    const reflowReady = Boolean(
-      job.artifacts?.bilingual_reflow_pdf?.available ||
-        job.artifacts?.bilingual_reflow_pdf?.buildable
-    );
-    const htmlReady = Boolean(
-      job.artifacts?.bilingual_html?.available || job.artifacts?.bilingual_html?.buildable
-    );
-    if (mode === "bilingual_reflow_pdf" && reflowReady) return "bilingual_reflow_pdf";
-    if (mode === "bilingual_pdf" && biPdfReady) return "bilingual_pdf";
-    if (mode === "bilingual_stream" && htmlReady) return "bilingual_html";
-    if (job.artifacts?.translated_pdf?.available) return "translated_pdf";
-    if (job.artifacts?.translated_output?.available) return "translated_output";
-    return "bilingual_html";
-  }
-
-  async function handleExportActive(explicitKind?: string): Promise<void> {
-    if (!activeJob) return;
-    const kind = explicitKind || resolveActiveArtifactKind(activeJob, viewerMode);
-    const wasAvailable = Boolean(activeJob.artifacts?.[kind]?.available);
-    try {
-      const res = await exportJobArtifact(activeJob.job_id, kind);
-      if (!wasAvailable) {
-        await refreshJobs();
-      }
-      showToast(`已导出到 data/exports/${res.filename}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "导出失败");
-    }
-  }
-
-  async function handleRevealActive(): Promise<void> {
-    if (!activeJob) return;
-    const kind = resolveActiveArtifactKind(activeJob, viewerMode);
-    const wasAvailable = Boolean(activeJob.artifacts?.[kind]?.available);
-    try {
-      await revealJobArtifact(activeJob.job_id, kind);
-      if (!wasAvailable) {
-        await refreshJobs();
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "打开目录失败");
     }
   }
 
@@ -409,14 +355,18 @@ export const App: React.FC = () => {
             PT
           </span>
           <span className="wb-brand-name">PaperTranslator v2</span>
-          {activeJob && (
-            <span
-              className="chip wb-brand-chip"
-              title={`${(activeJob.track || "pdf").toUpperCase()} · ${activeJob.title || activeJob.source_name}`}
-            >
-              {(activeJob.track || "pdf").toUpperCase()} · {activeJob.title || activeJob.source_name}
-            </span>
-          )}
+          {activeJob && (() => {
+            const disp = getJobDisplayInfo(activeJob);
+            const trackLabel = (activeJob.track || "pdf").toUpperCase();
+            return (
+              <span
+                className="chip wb-brand-chip"
+                title={`${trackLabel} · ${disp.fullTooltip}`}
+              >
+                {trackLabel} · {disp.compactLabel}
+              </span>
+            );
+          })()}
         </div>
 
         <div className="wb-topbar-center">
@@ -424,177 +374,131 @@ export const App: React.FC = () => {
             <button
               type="button"
               data-mode="dual_pdf"
-              className={viewerMode === "dual_pdf" ? "active" : ""}
-              onClick={() => setViewerMode("dual_pdf")}
-              title="左右同步浏览原文 PDF 与译文 PDF"
+              className={!exportOpen && viewerMode === "dual_pdf" ? "active" : ""}
+              onClick={() => {
+                setViewerMode("dual_pdf");
+                setExportOpen(false);
+              }}
+              title="左右同步对照浏览原文 PDF 与译文 PDF"
             >
-              双栏同步 PDF
+              双栏同步校对
             </button>
             <button
               type="button"
               data-mode="bilingual_stream"
-              className={viewerMode === "bilingual_stream" ? "active" : ""}
-              onClick={() => setViewerMode("bilingual_stream")}
-              title="按段落对照浏览、搜索并精修译文"
+              className={!exportOpen && viewerMode === "bilingual_stream" ? "active" : ""}
+              onClick={() => {
+                setViewerMode("bilingual_stream");
+                setExportOpen(false);
+              }}
+              title="按段落对照浏览、搜索并点击就地精修译文"
             >
               流式双语校对
-            </button>
-            <button
-              type="button"
-              data-mode="bilingual_pdf"
-              className={[
-                viewerMode === "bilingual_pdf" ? "active" : "",
-                !activeJob?.artifacts?.bilingual_pdf?.available ? "unavailable" : "",
-              ]
-                .filter(Boolean)
-                .join(" ")}
-              onClick={() => setViewerMode("bilingual_pdf")}
-              title={
-                activeJob?.artifacts?.bilingual_pdf?.available
-                  ? "预览双语对照拼版 PDF（已就绪）"
-                  : activeJob
-                    ? "点击查看双语拼版 PDF 状态或按需生成"
-                    : "请先从左侧导入 PDF / arXiv 论文并完成翻译"
-              }
-            >
-              {activeJob?.artifacts?.bilingual_pdf?.available && <span className="segmented-dot" />}
-              双语拼版 PDF
-            </button>
-            <button
-              type="button"
-              data-mode="bilingual_reflow_pdf"
-              className={[
-                viewerMode === "bilingual_reflow_pdf" ? "active" : "",
-                !activeJob?.artifacts?.bilingual_reflow_pdf?.available ? "unavailable" : "",
-              ]
-                .filter(Boolean)
-                .join(" ")}
-              onClick={() => setViewerMode("bilingual_reflow_pdf")}
-              title={
-                activeJob?.artifacts?.bilingual_reflow_pdf?.available
-                  ? "预览单栏自动分页流式双语 PDF（已就绪）"
-                  : activeJob
-                    ? "点击查看流式双语 PDF 状态或按需生成"
-                    : "请先从左侧导入任意文档并完成翻译"
-              }
-            >
-              {activeJob?.artifacts?.bilingual_reflow_pdf?.available && (
-                <span className="segmented-dot" />
-              )}
-              流式双语 PDF
             </button>
           </div>
         </div>
 
         <div className="wb-topbar-actions">
-          <button className="btn btn-sm" onClick={() => setGlossaryOpen(true)}>
+          <button type="button" className="btn btn-sm" onClick={() => setGlossaryOpen(true)}>
             <BookOpen size={14} />
             术语与记忆
           </button>
-          <button className="btn btn-sm" onClick={() => setQualityOpen(true)}>
+          <button type="button" className="btn btn-sm" onClick={() => setQualityOpen(true)}>
             <Activity size={14} />
             质量与费用
           </button>
-          <button className="btn btn-sm" onClick={() => setSettingsOpen(true)}>
+          <button type="button" className="btn btn-sm" onClick={() => setSettingsOpen(true)}>
             <Settings size={14} />
             设置
           </button>
           {activeJob && (
-            <>
-              <button
-                className="btn btn-sm"
-                onClick={() => void handleRevealActive()}
-                title="在资源管理器中定位输出文件"
-              >
-                <FolderOpen size={14} />
-              </button>
-              {(activeJob.artifacts?.bilingual_html?.available ||
-                activeJob.artifacts?.bilingual_html?.buildable) && (
-                <button
-                  className="btn btn-sm"
-                  onClick={() => void handleExportActive("bilingual_html")}
-                  title="导出可切换双语模式的独立 HTML5 阅读版"
-                >
-                  导出 HTML
-                </button>
-              )}
-              <button className="btn btn-primary btn-sm" onClick={() => void handleExportActive()}>
-                <Download size={14} />
-                导出成品
-              </button>
-            </>
+            <button
+              type="button"
+              className={`btn btn-primary btn-sm${exportOpen ? " active" : ""}`}
+              data-action="open-export-page"
+              aria-pressed={exportOpen}
+              onClick={() => setExportOpen(true)}
+            >
+              <Download size={14} />
+              导出成品
+            </button>
           )}
         </div>
       </header>
 
       <div className="wb-body">
-        <SidebarQueue
-          jobs={jobs}
-          selectedJobId={selectedJobId}
-          languages={languages}
-          defaultSourceLang={config?.source_lang || "auto"}
-          defaultTargetLang={config?.target_lang || "zh"}
-          defaultPauseGlossary={config?.pause_for_glossary_review ?? false}
-          defaultEnableCritic={config?.enable_critic ?? false}
-          defaultEnableVlm={config?.enable_vlm ?? false}
-          onSelectJob={(jid) => {
-            setSelectedJobId(jid);
-            setSelectedBlockId(null);
-          }}
-          onUploadFile={handleUploadFile}
-          onSubmitArxiv={handleSubmitArxiv}
-          onPauseJob={async (jid) => {
-            await pauseJob(jid);
-            await refreshJobs();
-          }}
-          onResumeJob={async (jid) => {
-            await resumeJob(jid);
-            await refreshJobs();
-          }}
-          onCancelJob={async (jid) => {
-            await cancelJob(jid);
-            await refreshJobs();
-          }}
-          onDeleteJob={async (jid) => {
-            await deleteJob(jid);
-            await refreshJobs();
-          }}
-          onOpenGlossaryReview={(jid) => {
-            setSelectedJobId(jid);
-            setGlossaryOpen(true);
-          }}
-        />
-
-        <DualPaneViewer
-          job={activeJob}
-          blocks={blocks}
-          pages={pages}
-          viewerMode={viewerMode}
-          selectedBlockId={selectedBlockId}
-          buildingArtifactKind={buildingArtifactKind}
-          onSelectBlock={(blk) => {
-            setSelectedBlockId(blk.block_id);
-            setShowInspector(true);
-          }}
-          onChangeViewerMode={setViewerMode}
-          onBuildArtifact={handleBuildArtifact}
-          onExportArtifact={handleExportActive}
-          onOpenGlossaryReview={() => setGlossaryOpen(true)}
-          onResumeJob={async (jid) => {
-            await resumeJob(jid);
-            await refreshJobs();
-          }}
-        />
-
-        {showInspector && (
-          <BlockInspector
-            block={selectedBlock}
-            defaultModel={config?.model || "deepseek-chat"}
-            onClose={() => setShowInspector(false)}
-            onSaveEdit={handleSaveBlockEdit}
-            onRetranslate={handleRetranslateBlock}
-            onUnlock={handleUnlockBlock}
+        {exportOpen && activeJob ? (
+          <ExportPage
+            job={activeJob}
+            jobs={jobs}
+            blocks={blocksJobId === activeJob.job_id ? blocks : []}
+            blocksLoading={blocksLoading && blocksJobId !== activeJob.job_id}
+            onSelectJob={(jid) => {
+              setSelectedJobId(jid);
+              setSelectedBlockId(null);
+            }}
+            onBack={() => setExportOpen(false)}
+            onJobUpdated={(updatedJob) => {
+              jobsReqSeqRef.current += 1;
+              setJobs((prev) =>
+                prev.map((j) => (j.job_id === updatedJob.job_id ? updatedJob : j))
+              );
+            }}
+            onRefreshJobs={refreshJobs}
+            onToast={showToast}
           />
+        ) : (
+          <>
+            <SidebarQueue
+              jobs={jobs}
+              selectedJobId={selectedJobId}
+              languages={languages}
+              defaultSourceLang={config?.source_lang || "auto"}
+              defaultTargetLang={config?.target_lang || "zh"}
+              defaultPauseGlossary={config?.pause_for_glossary_review ?? false}
+              defaultEnableCritic={config?.enable_critic ?? false}
+              defaultEnableVlm={config?.enable_vlm ?? false}
+              onSelectJob={(jid) => {
+                setSelectedJobId(jid);
+                setSelectedBlockId(null);
+              }}
+              onUploadFile={handleUploadFile}
+              onSubmitArxiv={handleSubmitArxiv}
+              onPauseJob={async (jid) => {
+                await pauseJob(jid);
+                await refreshJobs();
+              }}
+              onResumeJob={async (jid) => {
+                await resumeJob(jid);
+                await refreshJobs();
+              }}
+              onCancelJob={async (jid) => {
+                await cancelJob(jid);
+                await refreshJobs();
+              }}
+              onDeleteJob={async (jid) => {
+                await deleteJob(jid);
+                await refreshJobs();
+              }}
+              onOpenGlossaryReview={(jid) => {
+                setSelectedJobId(jid);
+                setGlossaryOpen(true);
+              }}
+            />
+
+            <DualPaneViewer
+              job={activeJob}
+              blocks={activeJob && blocksJobId === activeJob.job_id ? blocks : []}
+              pages={activeJob && blocksJobId === activeJob.job_id ? pages : []}
+              alignment={activeJob && blocksJobId === activeJob.job_id ? alignment : null}
+              viewerMode={viewerMode}
+              selectedBlockId={selectedBlockId}
+              onSelectBlock={(blk) => setSelectedBlockId(blk.block_id)}
+              onChangeViewerMode={setViewerMode}
+              onSaveBlockEdit={handleSaveBlockEdit}
+              onUnlockBlock={handleUnlockBlock}
+            />
+          </>
         )}
       </div>
 
@@ -623,17 +527,21 @@ export const App: React.FC = () => {
         }}
       />
 
-      <SettingsModal
-        open={settingsOpen}
-        config={config}
-        providers={providers}
-        onClose={() => setSettingsOpen(false)}
-        onSave={async (updates) => {
-          const updated = await saveConfig(updates);
-          setConfig(updated);
-          showToast("配置已保存至本地 SQLite");
-        }}
-      />
+      {settingsOpen && (
+        <SettingsModal
+          open={settingsOpen}
+          config={config}
+          providers={providers}
+          deepseekPricing={deepseekPricing}
+          onClose={() => setSettingsOpen(false)}
+          onSave={async (updates) => {
+            const updated = await saveConfig(updates);
+            setConfig(updated);
+            await refreshConfig();
+            showToast("配置已保存至本地 SQLite");
+          }}
+        />
+      )}
 
       {toast && <div className="toast-bar">{toast}</div>}
     </div>

@@ -1196,6 +1196,25 @@ def detect_page_tables(
 
     h_rules, v_rules = extract_vector_rules(page)
     detected: list[DetectedTable] = []
+    yolo_figures = [r.bbox for r in yolo_regions if r.label == "figure"]
+    yolo_tables = [r.bbox for r in yolo_regions if r.label == "table"]
+
+    def _inside_yolo_figure(box: BBox) -> bool:
+        """Reject false chart-gridline tables carved out of a YOLO-detected figure."""
+        if not yolo_figures or box.area <= 0.0:
+            return False
+        # Allow if YOLO itself also explicitly detects a table covering this region
+        for tb in yolo_tables:
+            ix = max(0.0, min(box.x1, tb.x1) - max(box.x0, tb.x0))
+            iy = max(0.0, min(box.y1, tb.y1) - max(box.y0, tb.y0))
+            if (ix * iy) / box.area >= 0.30:
+                return False
+        for fg in yolo_figures:
+            ix = max(0.0, min(box.x1, fg.x1) - max(box.x0, fg.x0))
+            iy = max(0.0, min(box.y1, fg.y1) - max(box.y0, fg.y0))
+            if (ix * iy) / box.area >= 0.55:
+                return True
+        return False
 
     def _overlaps_existing(box: BBox) -> bool:
         for existing in detected:
@@ -1219,13 +1238,13 @@ def detect_page_tables(
         table_id_prefix_base=prefix,
         page_links=page_links,
     ):
-        if not _overlaps_existing(rt.bbox):
+        if not _overlaps_existing(rt.bbox) and not _inside_yolo_figure(rt.bbox):
             detected.append(rt)
 
     # 2. Booktabs three-line tables from vector horizontal rule groups
     booktabs_cands = detect_booktabs_regions(h_rules, v_rules, page_width=pw, page_height=ph)
     for b_idx, (tbbox, grp_rules, is_three_line) in enumerate(booktabs_cands):
-        if _overlaps_existing(tbbox):
+        if _overlaps_existing(tbbox) or _inside_yolo_figure(tbbox):
             continue
         inner_tokens = [
             tok

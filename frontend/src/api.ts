@@ -3,6 +3,7 @@ import type {
   BilingualLayout,
   BlockInspectItem,
   BlocksInspectResponse,
+  DeepSeekPricingSnapshot,
   GlossaryEntry,
   JobItem,
   LanguageOption,
@@ -103,7 +104,7 @@ export interface SubmitOptions {
   pause_for_glossary_review: boolean;
   enable_critic: boolean;
   enable_vlm?: boolean;
-  bilingual_layout: BilingualLayout;
+  bilingual_layout?: BilingualLayout;
 }
 
 export async function uploadDocumentJob(file: File, opts: SubmitOptions): Promise<JobItem> {
@@ -117,7 +118,9 @@ export async function uploadDocumentJob(file: File, opts: SubmitOptions): Promis
   if (opts.enable_vlm !== undefined) {
     form.append("enable_vlm", String(opts.enable_vlm));
   }
-  form.append("bilingual_layout", opts.bilingual_layout);
+  if (opts.bilingual_layout) {
+    form.append("bilingual_layout", opts.bilingual_layout);
+  }
 
   const res = await apiFetch<{ job: JobItem }>("/api/jobs/upload", {
     method: "POST",
@@ -290,11 +293,15 @@ export async function buildJobArtifact(
   });
 }
 
-export async function revealJobArtifact(jobId: string, artifactKind: string): Promise<void> {
+export async function revealJobArtifact(
+  jobId: string,
+  target: string | { artifact_kind?: string; path?: string }
+): Promise<void> {
+  const payload = typeof target === "string" ? { artifact_kind: target } : target;
   await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/reveal`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ artifact_kind: artifactKind }),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -417,6 +424,7 @@ export async function deleteTMEntry(cacheKey: string): Promise<void> {
 
 export async function fetchConfig(): Promise<{
   config: AppConfigState;
+  deepseek_pricing: DeepSeekPricingSnapshot;
   providers: Record<string, ProviderPreset>;
   languages: LanguageOption[];
 }> {

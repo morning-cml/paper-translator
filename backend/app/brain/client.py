@@ -30,6 +30,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field
 
+from app.config import DEEPSEEK_LOCKED_MODEL, resolve_deepseek_flash_pricing
 from app.db.database import WorkbenchDB
 from app.db.ledger import TokenLedgerStore
 
@@ -340,7 +341,7 @@ class OpenAICompatibleLLMClient(AsyncLLMClient):
         *,
         api_key: str,
         base_url: str = "https://api.deepseek.com",
-        model: str = "deepseek-chat",
+        model: str = DEEPSEEK_LOCKED_MODEL,
         provider: str = "deepseek",
         temperature: float = 0.2,
         thinking: bool = False,
@@ -354,7 +355,10 @@ class OpenAICompatibleLLMClient(AsyncLLMClient):
         verify_ssl: bool = True,
         price_per_million_input: float = 0.0,
         price_per_million_output: float = 0.0,
+        price_per_million_cached_input: float | None = None,
         price_currency: str = "USD",
+        auto_deepseek_pricing: bool = False,
+        pricing_clock: Callable[[], datetime] | None = None,
         db: WorkbenchDB | None = None,
         ledger: TokenLedgerStore | None = None,
         capability_cache: dict[tuple[str, str], bool] | None = None,
@@ -377,7 +381,14 @@ class OpenAICompatibleLLMClient(AsyncLLMClient):
         self.base_backoff = max(0.0, float(base_backoff))
         self.price_per_million_input = max(0.0, float(price_per_million_input))
         self.price_per_million_output = max(0.0, float(price_per_million_output))
+        self.price_per_million_cached_input = (
+            max(0.0, float(price_per_million_cached_input))
+            if price_per_million_cached_input is not None
+            else None
+        )
         self.price_currency = price_currency
+        self.auto_deepseek_pricing = bool(auto_deepseek_pricing)
+        self._pricing_clock = pricing_clock
         self.db = db
         self.ledger = ledger if ledger is not None else (TokenLedgerStore(db) if db else None)
         self._capability_cache: dict[tuple[str, str], bool] = (
@@ -442,6 +453,17 @@ class OpenAICompatibleLLMClient(AsyncLLMClient):
     ) -> None:
         if self.ledger is None:
             return
+        p_in = self.price_per_million_input
+        p_out = self.price_per_million_output
+        p_cached = self.price_per_million_cached_input
+        currency = self.price_currency
+        if self.auto_deepseek_pricing:
+            now = self._pricing_clock() if self._pricing_clock is not None else None
+            snap = resolve_deepseek_flash_pricing(now)
+            p_in = snap.input_price
+            p_out = snap.output_price
+            p_cached = snap.cached_input_price
+            currency = snap.currency
         self.ledger.record(
             stage=stage,
             model=response.model,
@@ -450,9 +472,10 @@ class OpenAICompatibleLLMClient(AsyncLLMClient):
             total_tokens=response.total_tokens,
             cached_tokens=response.cached_tokens,
             estimated=response.usage_estimated,
-            price_per_million_input=self.price_per_million_input,
-            price_per_million_output=self.price_per_million_output,
-            currency=self.price_currency,
+            price_per_million_input=p_in,
+            price_per_million_output=p_out,
+            price_per_million_cached_input=p_cached,
+            currency=currency,
             latency_ms=response.latency_ms,
             job_id=job_id,
             doc_id=doc_id,

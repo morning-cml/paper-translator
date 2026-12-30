@@ -380,6 +380,8 @@ class _ReflowPaginator:
         self.content_w = self.content_x1 - self.content_x0
         self.min_y = options.margin_top
         self.max_y = options.page_height - options.margin_bottom
+        self.is_landscape = False
+        self._need_portrait_restore = False
 
         self.page: pymupdf.Page | None = None
         self.shape: pymupdf.Shape | None = None
@@ -398,15 +400,31 @@ class _ReflowPaginator:
             self.shape.commit(overlay=True)
             self.shape = None
 
-    def new_page(self) -> pymupdf.Page:
+    def new_page(self, *, landscape: bool = False) -> pymupdf.Page:
         self.flush_page()
-        pg = self.doc.new_page(width=self.opts.page_width, height=self.opts.page_height)
+        use_landscape = bool(landscape and self.opts.page_height > self.opts.page_width)
+        pw = self.opts.page_height if use_landscape else self.opts.page_width
+        ph = self.opts.page_width if use_landscape else self.opts.page_height
+        mx = min(self.opts.margin_x, 28.0) if use_landscape else self.opts.margin_x
+        pg = self.doc.new_page(width=pw, height=ph)
         self.page = pg
         self.shape = pg.new_shape()
         self.page_index = len(self.doc) - 1
         self._reg_fonts_by_page[self.page_index] = set()
+        self.is_landscape = use_landscape
+        if not use_landscape:
+            self._need_portrait_restore = False
+        self.content_x0 = mx
+        self.content_x1 = pw - mx
+        self.content_w = self.content_x1 - self.content_x0
+        self.min_y = self.opts.margin_top
+        self.max_y = ph - self.opts.margin_bottom
         self.cur_y = self.min_y
         return pg
+
+    def ensure_portrait(self) -> None:
+        if self._need_portrait_restore and self.is_landscape:
+            self.new_page(landscape=False)
 
     def draw_rect(
         self,
@@ -434,6 +452,7 @@ class _ReflowPaginator:
         self.shape.finish(color=color, width=width)
 
     def ensure_space(self, needed_h: float) -> None:
+        self.ensure_portrait()
         if self.cur_y + needed_h > self.max_y and self.cur_y > self.min_y + 2.0:
             self.new_page()
 
@@ -533,6 +552,7 @@ class _ReflowPaginator:
         """Stream wrapped lines across page boundaries with optional tinted background card."""
         if not lines:
             return
+        self.ensure_portrait()
         line_h = font_size * line_spacing
         ascent = font_size * 0.85
         bx0 = self.content_x0 if box_x0 is None else box_x0
@@ -582,6 +602,14 @@ class _ReflowPaginator:
 
         n_rows = grid.num_rows
         n_cols = grid.num_cols
+        use_landscape_tbl = bool(n_cols >= 8 and self.opts.page_height > self.opts.page_width)
+        if use_landscape_tbl:
+            if not self.is_landscape or self.cur_y > self.min_y + 2.0:
+                self.new_page(landscape=True)
+            self._need_portrait_restore = True
+        else:
+            self.ensure_portrait()
+
         rows_map: dict[int, list[TableCell]] = {}
         col_weights = [1.0] * n_cols
 
@@ -598,7 +626,7 @@ class _ReflowPaginator:
         # Dampen extreme weight ratios so every column remains comfortably legible
         damped = [w**0.55 for w in col_weights]
         sum_w = sum(damped) or 1.0
-        min_col_w = min(46.0, self.content_w / max(n_cols, 1))
+        min_col_w = min(46.0 if n_cols < 10 else 28.0, self.content_w / max(n_cols, 1))
         raw_widths = [max(min_col_w, self.content_w * (w / sum_w)) for w in damped]
         scale = self.content_w / sum(raw_widths)
         col_widths = [w * scale for w in raw_widths]
@@ -609,11 +637,26 @@ class _ReflowPaginator:
             col_x0s.append(acc)
             acc += w
 
-        cell_pad_x = 4.5
-        cell_pad_y = 4.0
-        tr_fs = max(7.8, self.opts.target_font_size - 1.6)
-        src_fs = max(7.2, self.opts.source_font_size - 1.4)
-        ls = 1.24
+        if n_cols >= 15:
+            cell_pad_x, cell_pad_y = 2.0, 2.5
+            tr_fs = min(5.8, max(5.2, self.opts.target_font_size - 4.5))
+            src_fs = min(5.3, max(4.8, self.opts.source_font_size - 3.9))
+            ls = 1.18
+        elif n_cols >= 10:
+            cell_pad_x, cell_pad_y = 2.5, 3.0
+            tr_fs = min(6.6, max(5.8, self.opts.target_font_size - 3.7))
+            src_fs = min(6.0, max(5.2, self.opts.source_font_size - 3.2))
+            ls = 1.20
+        elif n_cols >= 8:
+            cell_pad_x, cell_pad_y = 3.2, 3.4
+            tr_fs = min(7.2, max(6.4, self.opts.target_font_size - 3.0))
+            src_fs = min(6.6, max(5.8, self.opts.source_font_size - 2.6))
+            ls = 1.22
+        else:
+            cell_pad_x, cell_pad_y = 4.5, 4.0
+            tr_fs = max(7.8, self.opts.target_font_size - 1.6)
+            src_fs = max(7.2, self.opts.source_font_size - 1.4)
+            ls = 1.24
         min_row_h = tr_fs * ls + 2.0 * cell_pad_y
 
         def _prepare_cell(cell: TableCell, is_hdr: bool) -> dict[str, Any]:
@@ -836,7 +879,7 @@ class _ReflowPaginator:
                 avail_h = self.max_y - self.cur_y - 2.0 * cell_pad_y
                 if avail_h < tr_fs * ls * 2.0 and self.cur_y > self.min_y + hdr_total_h + 8.0:
                     _draw_rule(self.cur_y, 1.0, (0.118, 0.161, 0.231))
-                    self.new_page()
+                    self.new_page(landscape=use_landscape_tbl)
                     _start_table_on_current_page()
                     avail_h = max(tr_fs * ls * 2.0, self.max_y - self.cur_y - 2.0 * cell_pad_y)
 
@@ -884,7 +927,7 @@ class _ReflowPaginator:
                 )
                 if more_left:
                     _draw_rule(self.cur_y, 1.0, (0.118, 0.161, 0.231))
-                    self.new_page()
+                    self.new_page(landscape=use_landscape_tbl)
                     _start_table_on_current_page()
                 elif draw_trailing_hairline:
                     _draw_rule(self.cur_y, 0.4, (0.886, 0.910, 0.941))
@@ -893,7 +936,8 @@ class _ReflowPaginator:
         page_body_cap = max(min_row_h * 2.0, (self.max_y - self.min_y) - hdr_total_h - 6.0)
         first_group_h = sum(row_heights[r] for r in body_groups[0]) if body_groups else 0.0
         needed_first = hdr_total_h + min(first_group_h, page_body_cap) + 8.0
-        self.ensure_space(min(self.max_y - self.min_y, needed_first))
+        if not use_landscape_tbl:
+            self.ensure_space(min(self.max_y - self.min_y, needed_first))
         _start_table_on_current_page()
 
         for g_i, group in enumerate(body_groups):
@@ -904,7 +948,7 @@ class _ReflowPaginator:
                 continue
             if self.cur_y + group_h > self.max_y and self.cur_y > self.min_y + hdr_total_h + 8.0:
                 _draw_rule(self.cur_y, 1.0, (0.118, 0.161, 0.231))
-                self.new_page()
+                self.new_page(landscape=use_landscape_tbl)
                 _start_table_on_current_page()
             if group_h > (self.max_y - self.cur_y):
                 # Span group taller than one page: emit row-by-row with slicing fallback
@@ -918,7 +962,7 @@ class _ReflowPaginator:
                             and self.cur_y > self.min_y + hdr_total_h + 8.0
                         ):
                             _draw_rule(self.cur_y, 1.0, (0.118, 0.161, 0.231))
-                            self.new_page()
+                            self.new_page(landscape=use_landscape_tbl)
                             _start_table_on_current_page()
                         _draw_row_group([rr], draw_trailing_hairline=not last_row_overall)
                 continue
@@ -947,10 +991,13 @@ class _ReflowPaginator:
         )
         for pno in range(total_pages):
             pg = self.doc[pno]
+            pw = float(pg.rect.width)
+            ph = float(pg.rect.height)
+            mx = min(self.opts.margin_x, 28.0) if pw > ph else self.opts.margin_x
             reg = self._reg_fonts_by_page.setdefault(pno, set())
             sh = pg.new_shape()
             if pno >= 1 and title_runs:
-                cx = self.content_x0
+                cx = mx
                 for run in title_runs:
                     alias = run.face.register_on_page(pg, reg)
                     with contextlib.suppress(Exception):
@@ -963,8 +1010,8 @@ class _ReflowPaginator:
                         )
                     cx += run.width
                 sh.draw_line(
-                    pymupdf.Point(self.content_x0, self.opts.margin_top * 0.68),
-                    pymupdf.Point(self.content_x1, self.opts.margin_top * 0.68),
+                    pymupdf.Point(mx, self.opts.margin_top * 0.68),
+                    pymupdf.Point(pw - mx, self.opts.margin_top * 0.68),
                 )
                 sh.finish(color=(0.89, 0.91, 0.94), width=0.4)
 
@@ -973,8 +1020,8 @@ class _ReflowPaginator:
                 footer_txt, font_size=hf_fs, target_lang="en"
             )
             fw = sum(r.width for r in runs_f)
-            fx = (self.opts.page_width - fw) * 0.5
-            fy = self.opts.page_height - self.opts.margin_bottom * 0.45
+            fx = (pw - fw) * 0.5
+            fy = ph - self.opts.margin_bottom * 0.45
             for run in runs_f:
                 alias = run.face.register_on_page(pg, reg)
                 with contextlib.suppress(Exception):

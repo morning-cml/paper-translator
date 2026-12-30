@@ -540,3 +540,59 @@ def test_wal_pragma_retry_recovers_from_transient_lock(
         assert attempts["wal"] == 2
         assert db.journal_mode == "wal"
         assert db.fts5_enabled is True
+
+
+def test_calculate_cost_and_ledger_account_for_deepseek_cache_hits() -> None:
+    """Verify DeepSeek Flash cached vs uncached input pricing in CNY (off-peak & peak)."""
+    off_peak_cost = calculate_cost(
+        prompt_tokens=1_000_000,
+        completion_tokens=500_000,
+        cached_tokens=400_000,
+        price_per_million_input=1.0,
+        price_per_million_output=4.0,
+        price_per_million_cached_input=0.02,
+    )
+    assert off_peak_cost == pytest.approx(2.608, abs=1e-8)
+
+    peak_cost = calculate_cost(
+        prompt_tokens=1_000_000,
+        completion_tokens=500_000,
+        cached_tokens=400_000,
+        price_per_million_input=2.0,
+        price_per_million_output=8.0,
+        price_per_million_cached_input=0.04,
+    )
+    assert peak_cost == pytest.approx(5.216, abs=1e-8)
+
+    # Defensive clamp when cached_tokens > prompt_tokens
+    clamped_cost = calculate_cost(
+        prompt_tokens=100_000,
+        completion_tokens=0,
+        cached_tokens=200_000,
+        price_per_million_input=2.0,
+        price_per_million_output=8.0,
+        price_per_million_cached_input=0.04,
+    )
+    assert clamped_cost == pytest.approx(0.004, abs=1e-8)
+
+    with WorkbenchDB(":memory:") as db:
+        ledger = TokenLedgerStore(db)
+        entry = ledger.record(
+            job_id="j_ds",
+            stage="translate",
+            provider="deepseek",
+            model="deepseek-flash",
+            prompt_tokens=1_000_000,
+            completion_tokens=500_000,
+            cached_tokens=400_000,
+            price_per_million_input=1.0,
+            price_per_million_output=4.0,
+            price_per_million_cached_input=0.02,
+            currency="CNY",
+        )
+        assert entry.currency == "CNY"
+        assert entry.cost_usd == pytest.approx(2.608, abs=1e-8)
+        summary = ledger.summarize(job_id="j_ds")
+        assert summary.currency == "CNY"
+        assert summary.cached_tokens == 400_000
+        assert summary.total_cost == pytest.approx(2.608, abs=1e-8)

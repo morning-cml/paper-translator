@@ -18,6 +18,7 @@ Guards v1 regressions:
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
 import uuid
@@ -1796,6 +1797,21 @@ def rerender_pdf_pages(
 # ---------------------------------------------------------------------------
 
 
+def _extract_finite_xy(raw_to: Any) -> tuple[float, float] | None:
+    """Return finite ``(x, y)`` floats from a PyMuPDF Point/tuple, or ``None`` if NaN/Inf."""
+    if raw_to is None:
+        return None
+    tx = getattr(raw_to, "x", None)
+    ty = getattr(raw_to, "y", None)
+    if isinstance(raw_to, (tuple, list)) and len(raw_to) >= 2:
+        tx, ty = raw_to[0], raw_to[1]
+    if isinstance(tx, (int, float)) and isinstance(ty, (int, float)):
+        fx, fy = float(tx), float(ty)
+        if math.isfinite(fx) and math.isfinite(fy):
+            return (fx, fy)
+    return None
+
+
 def _resolve_link_for_compositor(
     lk: dict[str, Any],
     *,
@@ -1827,6 +1843,131 @@ def _resolve_link_for_compositor(
     return None
 
 
+_BADGE_SUBSET_CACHE: dict[str, tuple[bytes, pymupdf.Font]] = {}
+_BADGE_GLYPH_POOL = (
+    "原文译对齐续照页对照P.0123456789（）() -↔"
+)
+
+
+def _get_pre_subset_badge_font(
+    font_engine: FontFallbackEngine | None,
+) -> tuple[str, bytes, pymupdf.Font] | None:
+    """Return a tiny (~8 KB) pre-subsetted CJK TTF buffer + fitz.Font for alignment badges.
+
+    Subsetting ONLY the badge font upfront avoids ever calling `out_doc.subset_fonts()` on a
+    composited `show_pdf_page` PDF (which can mangle pre-subsetted CFF/Type0 XObject fonts).
+    """
+    if font_engine is None:
+        return None
+    face = (
+        font_engine.get_face("zh_sans_bold")
+        or font_engine.get_face("zh_serif_reg")
+        or next(
+            (
+                f
+                for k in font_engine.available_font_keys()
+                if (f := font_engine.get_face(k)) is not None and f.supports_codepoint(ord("原"))
+            ),
+            None,
+        )
+    )
+    if face is None:
+        return None
+    cache_key = face.key
+    cached = _BADGE_SUBSET_CACHE.get(cache_key)
+    if cached is not None:
+        return (f"ptalign_{cache_key}", cached[0], cached[1])
+
+    try:
+        import io as _io
+
+        from fontTools.subset import Options as _SubOpts
+        from fontTools.subset import Subsetter as _Subsetter
+        from fontTools.ttLib import TTFont as _TTFont
+
+        if face.font_bytes is not None:
+            tt = _TTFont(_io.BytesIO(face.font_bytes))
+        elif face.path is not None:
+            tt = _TTFont(str(face.path), fontNumber=face.font_number)
+        else:
+            return None
+
+        opts = _SubOpts()
+        opts.layout_features = ["*"]
+        opts.name_IDs = ["*"]
+        opts.notdef_outline = True
+        subsetter = _Subsetter(options=opts)
+        subsetter.populate(text=_BADGE_GLYPH_POOL)
+        subsetter.subset(tt)
+        buf = _io.BytesIO()
+        tt.save(buf)
+        tt.close()
+        sub_bytes = buf.getvalue()
+        fitz_font = pymupdf.Font(fontbuffer=sub_bytes)
+        _BADGE_SUBSET_CACHE[cache_key] = (sub_bytes, fitz_font)
+        return (f"ptalign_{cache_key}", sub_bytes, fitz_font)
+    except Exception:
+        return None
+
+
+def _draw_bilingual_alignment_badge(
+    page: pymupdf.Page,
+    pane_rect: pymupdf.Rect,
+    label: str,
+    *,
+    font_engine: FontFallbackEngine | None,
+    registered_fonts: set[str],
+) -> None:
+    """Draw a subtle top-right margin pill inside a bilingual pane without obscuring paper text."""
+    if not label or pane_rect.width < 120.0 or pane_rect.height < 80.0:
+        return
+    font_size = 7.4
+    badge_font = _get_pre_subset_badge_font(font_engine)
+
+    if badge_font is not None:
+        alias, font_bytes, measure_font = badge_font
+        text_w = float(measure_font.text_length(label, fontsize=font_size))
+    else:
+        ascii_label = "".join(ch if ord(ch) < 128 else " " for ch in label).strip()
+        if not ascii_label:
+            return
+        label = ascii_label
+        alias = "helv"
+        font_bytes = None
+        text_w = float(pymupdf.get_text_length(label, fontname="helv", fontsize=font_size))
+
+    pad_x = 5.5
+    pill_h = 13.0
+    pill_w = min(pane_rect.width - 16.0, text_w + pad_x * 2.0)
+    x1 = pane_rect.x1 - 8.0
+    x0 = max(pane_rect.x0 + 8.0, x1 - pill_w)
+    y0 = pane_rect.y0 + 6.0
+    y1 = y0 + pill_h
+    pill = pymupdf.Rect(x0, y0, x1, y1)
+
+    shape = page.new_shape()
+    shape.draw_rect(pill)
+    shape.finish(
+        color=(0.78, 0.83, 0.90),
+        fill=(0.95, 0.97, 0.99),
+        width=0.5,
+    )
+    shape.commit()
+
+    if font_bytes is not None and alias not in registered_fonts:
+        page.insert_font(fontname=alias, fontbuffer=font_bytes)
+        registered_fonts.add(alias)
+
+    baseline_y = y0 + pill_h * 0.74
+    page.insert_text(
+        pymupdf.Point(x0 + pad_x, baseline_y),
+        label,
+        fontsize=font_size,
+        fontname=alias,
+        color=(0.28, 0.34, 0.43),
+    )
+
+
 def build_bilingual_pdf(
     source_pdf_path: str | Path,
     translated_pdf_path: str | Path,
@@ -1834,15 +1975,23 @@ def build_bilingual_pdf(
     *,
     layout: BilingualLayout = "side_by_side",
     gap_pt: float = 8.0,
+    page_pairs: Sequence[tuple[int | None, int | None]] | None = None,
+    font_engine: FontFallbackEngine | None = None,
 ) -> PdfRenderReport:
     """Compose bilingual comparison PDF with 2-pass link & TOC remapping (#6).
 
     Supported modes:
     - `side_by_side`: left = original, right = translated on double-width page.
     - `top_bottom`: top = original, bottom = translated on double-height page.
-    - `interleaved`: alternating original page (2*i), translated page (2*i + 1).
+    - `interleaved`: alternating original page, translated page.
+
+    When `page_pairs` is provided (e.g. from Track A content-anchor alignment), each spread
+    places the explicitly paired `(orig_page, tr_page)` pages together, marking repeated or
+    cross-numbered panes with a subtle top-right margin pill so density differences never cause
+    cascading page drift across the rest of the paper.
 
     Guarantees:
+    - Handles unequal page counts (`len(src) > len(tgt)` and `len(src) < len(tgt)`) cleanly.
     - Pass 1 creates ALL output pages before inserting ANY cross-page links (#6).
     - Pass 2 remaps source-side links -> source-side targets and translated-side links ->
       translated-side targets, resolving `LINK_NAMED` -> `LINK_GOTO` and validating
@@ -1857,7 +2006,10 @@ def build_bilingual_pdf(
     toc_written = 0
 
     try:
-        n_pages = min(len(src_doc), len(tgt_doc))
+        n_src = len(src_doc)
+        n_tgt = len(tgt_doc)
+        if max(n_src, n_tgt) == 0:
+            raise ValueError("Cannot build bilingual PDF from empty documents.")
         src_names = src_doc.resolve_names()
         tgt_names = tgt_doc.resolve_names()
 
@@ -1871,8 +2023,9 @@ def build_bilingual_pdf(
         ) -> list[_SnapEntry]:
             # Pass A: snapshot visual geometry & link destinations BEFORE resetting rotation on
             # ANY page (so cross-page LINK_NAMED `to` converts using target page's true rotation!).
+            side_len = len(side_doc)
             snaps: list[_SnapEntry] = []
-            for pno in range(n_pages):
+            for pno in range(side_len):
                 pg = side_doc[pno]
                 w, h, rot = float(pg.rect.width), float(pg.rect.height), int(pg.rotation)
                 vis_links: list[tuple[BBox, tuple[str, dict[str, Any]]]] = []
@@ -1881,7 +2034,7 @@ def build_bilingual_pdf(
                     if raw_from is None:
                         continue
                     norm = _resolve_link_for_compositor(
-                        lk, resolved_names=side_names, src_page_count=n_pages
+                        lk, resolved_names=side_names, src_page_count=side_len
                     )
                     if norm is None:
                         continue
@@ -1895,22 +2048,14 @@ def build_bilingual_pdf(
                             norm = ("goto", {"page": tp, "to": vis_to})
                         else:
                             # LINK_GOTO `to` from `get_links()` is already in visual coords!
-                            tx = getattr(raw_to, "x", None)
-                            ty = getattr(raw_to, "y", None)
-                            if isinstance(raw_to, (tuple, list)) and len(raw_to) >= 2:
-                                tx, ty = float(raw_to[0]), float(raw_to[1])
-                            vis_to = (
-                                (float(tx), float(ty))
-                                if isinstance(tx, (int, float)) and isinstance(ty, (int, float))
-                                else None
-                            )
+                            vis_to = _extract_finite_xy(raw_to)
                             norm = ("goto", {"page": tp, "to": vis_to})
                     vis_rect = clamp_visual_rect(raw_from, pg)
                     if vis_rect.width > 0.5 and vis_rect.height > 0.5:
                         vis_links.append((vis_rect, norm))
                 snaps.append((w, h, rot, vis_links))
             # Pass B: normalize in-memory rotation to 0 after ALL cross-page snaps complete
-            for pno in range(n_pages):
+            for pno in range(side_len):
                 if snaps[pno][2] != 0:
                     side_doc[pno].set_rotation(0)
             return snaps
@@ -1918,24 +2063,96 @@ def build_bilingual_pdf(
         src_snapshots = _snapshot_doc(src_doc, src_names)
         tgt_snapshots = _snapshot_doc(tgt_doc, tgt_names)
 
-        # Track pane placements for Pass 2 link remapping:
-        # maps original_page_idx -> (out_page_idx, pane_rect, orig_w, orig_h)
+        fallback_src_dims = (
+            (src_snapshots[-1][0], src_snapshots[-1][1])
+            if src_snapshots
+            else (
+                (tgt_snapshots[0][0], tgt_snapshots[0][1]) if tgt_snapshots else (595.0, 842.0)
+            )
+        )
+        fallback_tgt_dims = (
+            (tgt_snapshots[-1][0], tgt_snapshots[-1][1])
+            if tgt_snapshots
+            else (
+                (src_snapshots[0][0], src_snapshots[0][1]) if src_snapshots else (595.0, 842.0)
+            )
+        )
+
+        # Build effective sequence of `(src_pno, tgt_pno)` spreads
+        custom_alignment = page_pairs is not None and len(page_pairs) > 0
+        resolved_pairs: list[tuple[int | None, int | None]] = []
+        if custom_alignment and page_pairs is not None:
+            for raw_s, raw_t in page_pairs:
+                sp = raw_s if (raw_s is not None and 0 <= raw_s < n_src) else None
+                tp = raw_t if (raw_t is not None and 0 <= raw_t < n_tgt) else None
+                if sp is not None or tp is not None:
+                    resolved_pairs.append((sp, tp))
+        if not resolved_pairs:
+            custom_alignment = False
+            n_pages = max(n_src, n_tgt)
+            resolved_pairs = [
+                (pno if pno < n_src else None, pno if pno < n_tgt else None)
+                for pno in range(n_pages)
+            ]
+
+        badge_font_engine = font_engine
+        if custom_alignment and badge_font_engine is None:
+            with contextlib.suppress(Exception):
+                badge_font_engine = get_default_font_engine()
+
+        # Track pane placements for Pass 2 link & TOC remapping:
+        # - primary map: first occurrence of original_page_idx -> (out_page_idx, pane_rect, w, h)
+        # - all placements: every spread occurrence so repeated panes retain clickable links too
         src_page_map: dict[int, tuple[int, pymupdf.Rect, float, float]] = {}
         tgt_page_map: dict[int, tuple[int, pymupdf.Rect, float, float]] = {}
+        src_placements: list[tuple[int, int, pymupdf.Rect, float, float]] = []
+        tgt_placements: list[tuple[int, int, pymupdf.Rect, float, float]] = []
+
+        seen_src_pages: set[int] = set()
+        seen_tgt_pages: set[int] = set()
+        last_interleaved_src: int | None = None
+        last_interleaved_tgt: int | None = None
 
         # ---------------- PASS 1: Create ALL pages & visual content ----------------
-        for pno in range(n_pages):
-            sw, sh, srot, _ = src_snapshots[pno]
-            tw, th, trot, _ = tgt_snapshots[pno]
+        for spno, tpno in resolved_pairs:
+            has_src = spno is not None
+            has_tgt = tpno is not None
+            if has_src:
+                assert spno is not None
+                sw, sh, srot, _ = src_snapshots[spno]
+            else:
+                sw, sh = fallback_src_dims
+                srot = 0
+            if has_tgt:
+                assert tpno is not None
+                tw, th, trot, _ = tgt_snapshots[tpno]
+            else:
+                tw, th = fallback_tgt_dims
+                trot = 0
+
+            src_repeated = has_src and (spno in seen_src_pages)
+            tgt_repeated = has_tgt and (tpno in seen_tgt_pages)
 
             if layout == "side_by_side":
+                out_idx = len(out_doc)
                 out_w = sw + gap_pt + tw
                 out_h = max(sh, th)
                 op = out_doc.new_page(width=out_w, height=out_h)
                 left_r = pymupdf.Rect(0.0, 0.0, sw, sh)
                 right_r = pymupdf.Rect(sw + gap_pt, 0.0, sw + gap_pt + tw, th)
-                op.show_pdf_page(left_r, src_doc, pno, rotate=-srot)
-                op.show_pdf_page(right_r, tgt_doc, pno, rotate=-trot)
+                page_reg_fonts: set[str] = set()
+                if has_src:
+                    assert spno is not None
+                    op.show_pdf_page(left_r, src_doc, spno, rotate=-srot)
+                    src_page_map.setdefault(spno, (out_idx, left_r, sw, sh))
+                    src_placements.append((spno, out_idx, left_r, sw, sh))
+                    seen_src_pages.add(spno)
+                if has_tgt:
+                    assert tpno is not None
+                    op.show_pdf_page(right_r, tgt_doc, tpno, rotate=-trot)
+                    tgt_page_map.setdefault(tpno, (out_idx, right_r, tw, th))
+                    tgt_placements.append((tpno, out_idx, right_r, tw, th))
+                    seen_tgt_pages.add(tpno)
                 # Subtle vertical divider line
                 div_x = sw + gap_pt * 0.5
                 op.draw_line(
@@ -1944,17 +2161,57 @@ def build_bilingual_pdf(
                     color=(0.82, 0.82, 0.82),
                     width=0.5,
                 )
-                src_page_map[pno] = (pno, left_r, sw, sh)
-                tgt_page_map[pno] = (pno, right_r, tw, th)
+                if custom_alignment:
+                    if src_repeated and spno is not None:
+                        _draw_bilingual_alignment_badge(
+                            op,
+                            left_r,
+                            f"原文 P.{spno + 1}（续对照）",
+                            font_engine=badge_font_engine,
+                            registered_fonts=page_reg_fonts,
+                        )
+                    if tgt_repeated and tpno is not None:
+                        _draw_bilingual_alignment_badge(
+                            op,
+                            right_r,
+                            f"译文 P.{tpno + 1}（续对照）",
+                            font_engine=badge_font_engine,
+                            registered_fonts=page_reg_fonts,
+                        )
+                    elif (
+                        spno is not None
+                        and tpno is not None
+                        and spno != tpno
+                        and not src_repeated
+                    ):
+                        _draw_bilingual_alignment_badge(
+                            op,
+                            right_r,
+                            f"对齐原文 P.{spno + 1}",
+                            font_engine=badge_font_engine,
+                            registered_fonts=page_reg_fonts,
+                        )
 
             elif layout == "top_bottom":
+                out_idx = len(out_doc)
                 out_w = max(sw, tw)
                 out_h = sh + gap_pt + th
                 op = out_doc.new_page(width=out_w, height=out_h)
                 top_r = pymupdf.Rect(0.0, 0.0, sw, sh)
                 bot_r = pymupdf.Rect(0.0, sh + gap_pt, tw, sh + gap_pt + th)
-                op.show_pdf_page(top_r, src_doc, pno, rotate=-srot)
-                op.show_pdf_page(bot_r, tgt_doc, pno, rotate=-trot)
+                page_reg_fonts = set()
+                if has_src:
+                    assert spno is not None
+                    op.show_pdf_page(top_r, src_doc, spno, rotate=-srot)
+                    src_page_map.setdefault(spno, (out_idx, top_r, sw, sh))
+                    src_placements.append((spno, out_idx, top_r, sw, sh))
+                    seen_src_pages.add(spno)
+                if has_tgt:
+                    assert tpno is not None
+                    op.show_pdf_page(bot_r, tgt_doc, tpno, rotate=-trot)
+                    tgt_page_map.setdefault(tpno, (out_idx, bot_r, tw, th))
+                    tgt_placements.append((tpno, out_idx, bot_r, tw, th))
+                    seen_tgt_pages.add(tpno)
                 div_y = sh + gap_pt * 0.5
                 op.draw_line(
                     pymupdf.Point(0.0, div_y),
@@ -1962,21 +2219,69 @@ def build_bilingual_pdf(
                     color=(0.82, 0.82, 0.82),
                     width=0.5,
                 )
-                src_page_map[pno] = (pno, top_r, sw, sh)
-                tgt_page_map[pno] = (pno, bot_r, tw, th)
+                if custom_alignment:
+                    if src_repeated and spno is not None:
+                        _draw_bilingual_alignment_badge(
+                            op,
+                            top_r,
+                            f"原文 P.{spno + 1}（续对照）",
+                            font_engine=badge_font_engine,
+                            registered_fonts=page_reg_fonts,
+                        )
+                    if tgt_repeated and tpno is not None:
+                        _draw_bilingual_alignment_badge(
+                            op,
+                            bot_r,
+                            f"译文 P.{tpno + 1}（续对照）",
+                            font_engine=badge_font_engine,
+                            registered_fonts=page_reg_fonts,
+                        )
+                    elif (
+                        spno is not None
+                        and tpno is not None
+                        and spno != tpno
+                        and not src_repeated
+                    ):
+                        _draw_bilingual_alignment_badge(
+                            op,
+                            bot_r,
+                            f"对齐原文 P.{spno + 1}",
+                            font_engine=badge_font_engine,
+                            registered_fonts=page_reg_fonts,
+                        )
 
             elif layout == "interleaved":
-                out_src_idx = len(out_doc)
-                op_src = out_doc.new_page(width=sw, height=sh)
-                src_r = pymupdf.Rect(0.0, 0.0, sw, sh)
-                op_src.show_pdf_page(src_r, src_doc, pno, rotate=-srot)
-                src_page_map[pno] = (out_src_idx, src_r, sw, sh)
+                # In custom-aligned interleaved mode, avoid emitting duplicate back-to-back copies
+                # of the same page while preserving exact content order across both documents.
+                emit_src = (not custom_alignment) or (
+                    has_src and spno != last_interleaved_src
+                )
+                emit_tgt = (not custom_alignment) or (
+                    has_tgt and tpno != last_interleaved_tgt
+                )
+                if emit_src:
+                    out_src_idx = len(out_doc)
+                    op_src = out_doc.new_page(width=sw, height=sh)
+                    src_r = pymupdf.Rect(0.0, 0.0, sw, sh)
+                    if has_src:
+                        assert spno is not None
+                        op_src.show_pdf_page(src_r, src_doc, spno, rotate=-srot)
+                        src_page_map.setdefault(spno, (out_src_idx, src_r, sw, sh))
+                        src_placements.append((spno, out_src_idx, src_r, sw, sh))
+                        seen_src_pages.add(spno)
+                        last_interleaved_src = spno
 
-                out_tgt_idx = len(out_doc)
-                op_tgt = out_doc.new_page(width=tw, height=th)
-                tgt_r = pymupdf.Rect(0.0, 0.0, tw, th)
-                op_tgt.show_pdf_page(tgt_r, tgt_doc, pno, rotate=-trot)
-                tgt_page_map[pno] = (out_tgt_idx, tgt_r, tw, th)
+                if emit_tgt:
+                    out_tgt_idx = len(out_doc)
+                    op_tgt = out_doc.new_page(width=tw, height=th)
+                    tgt_r = pymupdf.Rect(0.0, 0.0, tw, th)
+                    if has_tgt:
+                        assert tpno is not None
+                        op_tgt.show_pdf_page(tgt_r, tgt_doc, tpno, rotate=-trot)
+                        tgt_page_map.setdefault(tpno, (out_tgt_idx, tgt_r, tw, th))
+                        tgt_placements.append((tpno, out_tgt_idx, tgt_r, tw, th))
+                        seen_tgt_pages.add(tpno)
+                        last_interleaved_tgt = tpno
             else:
                 raise ValueError(f"Unsupported bilingual layout: {layout!r}")
 
@@ -1985,12 +2290,12 @@ def build_bilingual_pdf(
         # ---------------- PASS 2: Remap ALL links & TOC bookmarks ----------------
         def _copy_links_for_side(
             side_snaps: list[_SnapEntry],
+            side_placements: list[tuple[int, int, pymupdf.Rect, float, float]],
             side_map: dict[int, tuple[int, pymupdf.Rect, float, float]],
         ) -> int:
             added = 0
-            for pno in range(n_pages):
+            for pno, out_pno, pane_rect, _pw, _ph in side_placements:
                 orig_w, orig_h, _rot, vis_links = side_snaps[pno]
-                out_pno, pane_rect, _pw, _ph = side_map[pno]
                 out_page = out_doc[out_pno]
                 sx = pane_rect.width / max(orig_w, 1.0)
                 sy = pane_rect.height / max(orig_h, 1.0)
@@ -2026,23 +2331,19 @@ def build_bilingual_pdf(
                         # Map destination `to` point into target pane when available
                         dest_x = target_pane_rect.x0
                         dest_y = target_pane_rect.y0
-                        raw_to = payload.get("to")
-                        if raw_to is not None:
-                            tx = getattr(raw_to, "x", None)
-                            ty = getattr(raw_to, "y", None)
-                            if isinstance(raw_to, (tuple, list)) and len(raw_to) >= 2:
-                                tx, ty = float(raw_to[0]), float(raw_to[1])
-                            if isinstance(tx, (int, float)) and isinstance(ty, (int, float)):
-                                tsx = target_pane_rect.width / max(t_ow, 1.0)
-                                tsy = target_pane_rect.height / max(t_oh, 1.0)
-                                dest_x = max(
-                                    target_pane_rect.x0,
-                                    min(target_pane_rect.x1, target_pane_rect.x0 + float(tx) * tsx),
-                                )
-                                dest_y = max(
-                                    target_pane_rect.y0,
-                                    min(target_pane_rect.y1, target_pane_rect.y0 + float(ty) * tsy),
-                                )
+                        finite_to = _extract_finite_xy(payload.get("to"))
+                        if finite_to is not None:
+                            tx, ty = finite_to
+                            tsx = target_pane_rect.width / max(t_ow, 1.0)
+                            tsy = target_pane_rect.height / max(t_oh, 1.0)
+                            dest_x = max(
+                                target_pane_rect.x0,
+                                min(target_pane_rect.x1, target_pane_rect.x0 + tx * tsx),
+                            )
+                            dest_y = max(
+                                target_pane_rect.y0,
+                                min(target_pane_rect.y1, target_pane_rect.y0 + ty * tsy),
+                            )
                         dest_pt = pymupdf.Point(dest_x, dest_y)
                         try:
                             out_page.insert_link(
@@ -2058,13 +2359,20 @@ def build_bilingual_pdf(
                             warnings.append(f"Bilingual GOTO link error p{pno}: {exc}")
             return added
 
-        links_written += _copy_links_for_side(src_snapshots, src_page_map)
-        links_written += _copy_links_for_side(tgt_snapshots, tgt_page_map)
+        links_written += _copy_links_for_side(src_snapshots, src_placements, src_page_map)
+        links_written += _copy_links_for_side(tgt_snapshots, tgt_placements, tgt_page_map)
 
-        # Remap TOC bookmarks to translated-side output page indices
-        base_toc = tgt_doc.get_toc(simple=True) or src_doc.get_toc(simple=True)
-        toc_page_map = {pno: tgt_page_map[pno][0] for pno in range(n_pages)}
-        toc_written = _clean_and_apply_toc(out_doc, base_toc, page_mapper=toc_page_map)
+        # Remap TOC bookmarks using the matching side's page map (prefer translated TOC;
+        # fall back to original TOC if translated has no valid bookmarks).
+        tgt_toc = tgt_doc.get_toc(simple=True)
+        if tgt_toc:
+            tgt_toc_map = {pno: info[0] for pno, info in tgt_page_map.items()}
+            toc_written = _clean_and_apply_toc(out_doc, tgt_toc, page_mapper=tgt_toc_map)
+        if toc_written == 0:
+            src_toc = src_doc.get_toc(simple=True)
+            if src_toc:
+                src_toc_map = {pno: info[0] for pno, info in src_page_map.items()}
+                toc_written = _clean_and_apply_toc(out_doc, src_toc, page_mapper=src_toc_map)
 
         actual_out = atomic_save_fitz_doc(out_doc, output_pdf_path)
     finally:
@@ -2114,10 +2422,12 @@ def update_bilingual_pdf_pages(
     links_written = 0
     toc_written = 0
     try:
-        n_pages = min(len(src_doc), len(tgt_doc))
+        n_src = len(src_doc)
+        n_tgt = len(tgt_doc)
+        n_pages = min(n_src, n_tgt)
         expected_bi_pages = n_pages * 2 if layout == "interleaved" else n_pages
         affected = sorted({int(p) for p in page_indices if 0 <= int(p) < n_pages})
-        if len(bi_doc) != expected_bi_pages or not affected:
+        if n_src != n_tgt or len(bi_doc) != expected_bi_pages or not affected:
             need_full_rebuild = True
         else:
             # Build a clean 2-pass refresh for affected pages while leaving untouched pages alone:
@@ -2177,15 +2487,7 @@ def update_bilingual_pdf_pages(
                             vis_to = named_dest_to_visual_point(raw_to, side_doc[tp])
                             norm = ("goto", {"page": tp, "to": vis_to})
                         else:
-                            tx = getattr(raw_to, "x", None)
-                            ty = getattr(raw_to, "y", None)
-                            if isinstance(raw_to, (tuple, list)) and len(raw_to) >= 2:
-                                tx, ty = float(raw_to[0]), float(raw_to[1])
-                            vis_to = (
-                                (float(tx), float(ty))
-                                if isinstance(tx, (int, float)) and isinstance(ty, (int, float))
-                                else None
-                            )
+                            vis_to = _extract_finite_xy(raw_to)
                             norm = ("goto", {"page": tp, "to": vis_to})
                     vis_rect = clamp_visual_rect(raw_from, pg)
                     if vis_rect.width > 0.5 and vis_rect.height > 0.5:
@@ -2306,25 +2608,19 @@ def update_bilingual_pdf_pages(
                             if 0 <= tp_out < total_out:
                                 t_pane_r, t_ow, t_oh = _target_pane_rect(tp_orig, is_tgt_side)
                                 dest_x, dest_y = t_pane_r.x0, t_pane_r.y0
-                                raw_to = payload.get("to")
-                                if raw_to is not None:
-                                    tx = getattr(raw_to, "x", None)
-                                    ty = getattr(raw_to, "y", None)
-                                    if isinstance(raw_to, (tuple, list)) and len(raw_to) >= 2:
-                                        tx, ty = float(raw_to[0]), float(raw_to[1])
-                                    if isinstance(tx, (int, float)) and isinstance(
-                                        ty, (int, float)
-                                    ):
-                                        tsx = t_pane_r.width / max(t_ow, 1.0)
-                                        tsy = t_pane_r.height / max(t_oh, 1.0)
-                                        dest_x = max(
-                                            t_pane_r.x0,
-                                            min(t_pane_r.x1, t_pane_r.x0 + float(tx) * tsx),
-                                        )
-                                        dest_y = max(
-                                            t_pane_r.y0,
-                                            min(t_pane_r.y1, t_pane_r.y0 + float(ty) * tsy),
-                                        )
+                                finite_to = _extract_finite_xy(payload.get("to"))
+                                if finite_to is not None:
+                                    tx, ty = finite_to
+                                    tsx = t_pane_r.width / max(t_ow, 1.0)
+                                    tsy = t_pane_r.height / max(t_oh, 1.0)
+                                    dest_x = max(
+                                        t_pane_r.x0,
+                                        min(t_pane_r.x1, t_pane_r.x0 + tx * tsx),
+                                    )
+                                    dest_y = max(
+                                        t_pane_r.y0,
+                                        min(t_pane_r.y1, t_pane_r.y0 + ty * tsy),
+                                    )
                                 with contextlib.suppress(Exception):
                                     op.insert_link(
                                         {
@@ -2346,12 +2642,9 @@ def update_bilingual_pdf_pages(
                         "from": to_unrotated_rect(vis_from, opage),
                         "page": int(old_lk["page"]),
                     }
-                    raw_to = old_lk.get("to")
-                    if raw_to is not None:
-                        tx = getattr(raw_to, "x", None)
-                        ty = getattr(raw_to, "y", None)
-                        if isinstance(tx, (int, float)) and isinstance(ty, (int, float)):
-                            re_lk["to"] = pymupdf.Point(float(tx), float(ty))
+                    finite_to = _extract_finite_xy(old_lk.get("to"))
+                    if finite_to is not None:
+                        re_lk["to"] = pymupdf.Point(finite_to[0], finite_to[1])
                     opage.insert_link(re_lk)
 
             toc_written = _clean_and_apply_toc(bi_doc, saved_toc)

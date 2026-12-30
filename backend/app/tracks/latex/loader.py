@@ -32,6 +32,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
+import pymupdf
 from pydantic import BaseModel, Field
 
 _MODERN_ARXIV_RE = re.compile(r"^\d{4}\.\d{4,5}(?:v\d+)?$")
@@ -253,7 +254,9 @@ async def download_arxiv_source(
     try:
         for url in urls:
             try:
-                resp = await active_client.get(url, headers=headers, timeout=timeout)
+                resp = await active_client.get(
+                    url, headers=headers, timeout=timeout, follow_redirects=True
+                )
             except httpx.HTTPError as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 continue
@@ -284,6 +287,90 @@ async def download_arxiv_source(
 
     safe_stem = arxiv_id.replace("/", "_")
     target = out_dir / f"{safe_stem}{ext}"
+    return _write_bytes_atomic(target, data)
+
+
+def _validate_pdf_payload(data: bytes) -> bool:
+    """Return True iff ``data`` has ``%PDF-`` magic header and parses as a >=1-page PDF."""
+    if not data or not data.startswith(b"%PDF-"):
+        return False
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+        try:
+            if len(doc) <= 0:
+                return False
+            # Touch page 0 geometry to reject truncated/corrupt page trees
+            _ = doc[0].rect
+            return True
+        finally:
+            doc.close()
+    except Exception:
+        return False
+
+
+async def download_arxiv_pdf(
+    arxiv_id_or_url: str,
+    dest_path: str | Path,
+    *,
+    client: httpx.AsyncClient | None = None,
+    timeout: float = 60.0,
+) -> Path:
+    """Asynchronously fetch the official arXiv PDF and save atomically.
+
+    Validates both ``%PDF-`` magic header and PyMuPDF readability before atomically
+    persisting to ``dest_path`` (if ``dest_path`` is an existing directory, saves as
+    ``<safe_arxiv_id>_original.pdf`` inside it).
+
+    Raises:
+        ArxivSourceError: If all candidate endpoints fail or return non-PDF/corrupt data.
+    """
+    arxiv_id = parse_arxiv_id(arxiv_id_or_url)
+    dest = Path(dest_path)
+    safe_stem = arxiv_id.replace("/", "_")
+    target = (dest / f"{safe_stem}_original.pdf") if dest.is_dir() else dest
+
+    urls = [
+        f"https://arxiv.org/pdf/{arxiv_id}.pdf",
+        f"https://export.arxiv.org/pdf/{arxiv_id}.pdf",
+    ]
+    headers = {"User-Agent": DEFAULT_ARXIV_USER_AGENT}
+
+    owns_client = client is None
+    active_client = (
+        httpx.AsyncClient(follow_redirects=True, timeout=timeout, headers=headers)
+        if owns_client
+        else client
+    )
+    last_error: str | None = None
+    data: bytes | None = None
+    try:
+        for url in urls:
+            try:
+                resp = await active_client.get(
+                    url, headers=headers, timeout=timeout, follow_redirects=True
+                )
+            except httpx.HTTPError as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                continue
+            if resp.status_code == 200 and resp.content:
+                if _validate_pdf_payload(resp.content):
+                    data = resp.content
+                    break
+                last_error = f"Invalid or non-PDF payload returned from {url}"
+                continue
+            last_error = f"HTTP {resp.status_code} from {url}"
+            if resp.status_code in {404, 410}:
+                break
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    if data is None:
+        raise ArxivSourceError(
+            f"Failed to download official arXiv PDF for {arxiv_id!r}: "
+            f"{last_error or 'empty response'}"
+        )
+
     return _write_bytes_atomic(target, data)
 
 

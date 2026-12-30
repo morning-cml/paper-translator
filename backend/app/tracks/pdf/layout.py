@@ -28,10 +28,10 @@ from PIL import Image
 
 from app.config import discover_legacy_repo_root
 from app.ir.models import BBox
+from app.runtime_paths import default_models_dir
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
 MODEL_FILENAME = "doclayout_yolo_docstructbench_imgsz1024.onnx"
-DEFAULT_LOCAL_MODEL_PATH = _REPO_ROOT / "data" / "models" / MODEL_FILENAME
+DEFAULT_LOCAL_MODEL_PATH = default_models_dir() / MODEL_FILENAME
 
 
 def discover_legacy_model_path() -> Path | None:
@@ -190,7 +190,7 @@ def resolve_yolo_model_path(explicit: str | Path | None = None) -> Path | None:
     env_model = (os.environ.get("PAPER_TRANSLATOR_YOLO_MODEL") or "").strip()
     if env_model:
         candidates.append(Path(env_model))
-    candidates.append(DEFAULT_LOCAL_MODEL_PATH)
+    candidates.append(default_models_dir() / MODEL_FILENAME)
     legacy = discover_legacy_model_path()
     if legacy is not None:
         candidates.append(legacy)

@@ -394,3 +394,66 @@ async def test_ollama_empty_api_key_and_case_insensitive_retry_after() -> None:
     assert "authorization" not in {k.lower() for k in seen_headers[0]}
 
     assert parse_retry_after({"RETRY-AFTER": "7.5"}, cap=60.0) == 7.5
+
+
+@pytest.mark.asyncio
+async def test_deepseek_auto_dynamic_pricing_records_cny_peak_and_offpeak_with_cache(
+    tmp_path: Path,
+) -> None:
+    """Verify OpenAICompatibleLLMClient applies live Beijing-time CNY pricing + cache hits."""
+    from datetime import datetime, timedelta, timezone
+
+    bj = timezone(timedelta(hours=8))
+    clock_state = {"now": datetime(2026, 12, 28, 22, 0, tzinfo=bj)}  # Mon 22:00 -> off-peak
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "deepseek-flash",
+                "choices": [{"message": {"content": "译文结果"}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 1_000_000,
+                    "completion_tokens": 500_000,
+                    "total_tokens": 1_500_000,
+                    "prompt_cache_hit_tokens": 400_000,
+                },
+            },
+        )
+
+    with WorkbenchDB(tmp_path / "ds_pricing.db") as db:
+        ledger = TokenLedgerStore(db)
+        async with OpenAICompatibleLLMClient(
+            api_key="sk-ds-test",
+            base_url="https://api.deepseek.com",
+            model="deepseek-flash",
+            provider="deepseek",
+            auto_deepseek_pricing=True,
+            pricing_clock=lambda: clock_state["now"],
+            db=db,
+            ledger=ledger,
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            await client.chat(
+                [{"role": "user", "content": "off-peak call"}],
+                stage="translate",
+                job_id="job-ds",
+            )
+            # Advance clock into peak period (Mon 10:00 UTC+8)
+            clock_state["now"] = datetime(2026, 12, 28, 10, 0, tzinfo=bj)
+            await client.chat(
+                [{"role": "user", "content": "peak call"}],
+                stage="translate",
+                job_id="job-ds",
+            )
+
+        entries = ledger.list_entries(job_id="job-ds")
+        assert len(entries) == 2
+        assert entries[0].currency == "CNY"
+        assert entries[0].cost_usd == pytest.approx(2.608, abs=1e-8)
+        assert entries[1].currency == "CNY"
+        assert entries[1].cost_usd == pytest.approx(5.216, abs=1e-8)
+        summary = ledger.summarize(job_id="job-ds")
+        assert summary.currency == "CNY"
+        assert summary.cached_tokens == 800_000
+        assert summary.total_cost == pytest.approx(7.824, abs=1e-8)

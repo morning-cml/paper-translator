@@ -15,12 +15,14 @@ Key guarantees:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -30,9 +32,9 @@ from pydantic import BaseModel, Field
 
 from app.ir.models import BlockNode
 
-from .loader import normalize_rel_posix
+from .loader import LatexProject, normalize_rel_posix
 from .parser import LatexBlockBinding, ParsedLatexDocument
-from .preamble import discover_texlive_bin_dirs
+from .preamble import analyze_preamble, discover_texlive_bin_dirs
 from .reconstructor import (
     ReconstructedLatexProject,
     escape_latex_text,
@@ -61,6 +63,7 @@ _WARNING_RE = re.compile(
     r"^(?:LaTeX|Package\s+\S+|Class\s+\S+|Overfull|Underfull)\s+Warning:.*$",
     re.MULTILINE,
 )
+_MISSING_CLASS_RE = re.compile(r"LaTeX Error:\s*File `[^']+\.cls' not found\.")
 
 _STALE_AUX_SUFFIXES: frozenset[str] = frozenset(
     {
@@ -102,6 +105,7 @@ class LatexToolchain(BaseModel):
 
     bin_dir: str | None = None
     latexmk: str | None = None
+    pdflatex: str | None = None
     xelatex: str | None = None
     lualatex: str | None = None
     synctex: str | None = None
@@ -109,6 +113,10 @@ class LatexToolchain(BaseModel):
     @property
     def available(self) -> bool:
         return bool(self.latexmk and (self.xelatex or self.lualatex))
+
+    @property
+    def has_any_engine(self) -> bool:
+        return bool(self.latexmk and (self.pdflatex or self.xelatex or self.lualatex))
 
 
 class LatexCompileResult(BaseModel):
@@ -130,6 +138,19 @@ class LatexCompileResult(BaseModel):
     warnings_count: int = 0
     log_excerpt: str = ""
 
+    @property
+    def error_summary(self) -> str:
+        """Concise human-readable error summary derived from diagnostics or log excerpt."""
+        if self.errors:
+            return "; ".join(
+                f"{d.file_path}:{d.line}: {d.message}" if d.line else d.message
+                for d in self.errors[:3]
+            )
+        if not self.success and self.log_excerpt:
+            lines = [ln.strip() for ln in self.log_excerpt.splitlines() if ln.strip()]
+            return lines[-1][:300] if lines else ""
+        return ""
+
 
 def discover_texlive_toolchain(texlive_bin: str | Path | None = None) -> LatexToolchain:
     """Locate local TeX Live binaries without modifying system PATH or TeX config."""
@@ -145,12 +166,13 @@ def discover_texlive_toolchain(texlive_bin: str | Path | None = None) -> LatexTo
         return shutil.which(tool)
 
     lmk = _find("latexmk")
+    pdf = _find("pdflatex")
     xe = _find("xelatex")
     lua = _find("lualatex")
     st = _find("synctex")
 
     bin_dir: str | None = None
-    for found in (lmk, xe, lua):
+    for found in (lmk, xe, lua, pdf):
         if found:
             bin_dir = str(Path(found).parent)
             break
@@ -158,6 +180,7 @@ def discover_texlive_toolchain(texlive_bin: str | Path | None = None) -> LatexTo
     return LatexToolchain(
         bin_dir=bin_dir,
         latexmk=lmk,
+        pdflatex=pdf,
         xelatex=xe,
         lualatex=lua,
         synctex=st,
@@ -430,6 +453,17 @@ def _copy_project_to_sandbox(project_root: Path, build_dir: Path) -> None:
         shutil.copy2(src_path, dst_path)
 
 
+def _remove_stale_main_outputs(build_dir: Path, main_tex: str) -> None:
+    """Delete any pre-existing main output PDF/synctex so failed builds never return stale files."""
+    stem = Path(main_tex).stem
+    rel_parent = Path(main_tex).parent
+    for base in (build_dir, build_dir / rel_parent):
+        for suffix in (".pdf", ".synctex.gz", ".synctex"):
+            cand = base / f"{stem}{suffix}"
+            if cand.is_file():
+                cand.unlink(missing_ok=True)
+
+
 def _write_reconstructed_files(reconstructed: ReconstructedLatexProject, build_dir: Path) -> None:
     for rel, content in reconstructed.files.items():
         if rel.lower().endswith(".bbl"):
@@ -555,7 +589,12 @@ def _run_latexmk_once(
     if not toolchain.latexmk:
         raise RuntimeError("latexmk executable not found in local TeX Live installation.")
 
-    engine_flag = "-lualatex" if engine == "lualatex" else "-xelatex"
+    if engine == "pdflatex":
+        engine_flag = "-pdf"
+    elif engine == "lualatex":
+        engine_flag = "-lualatex"
+    else:
+        engine_flag = "-xelatex"
     cmd: list[str] = [
         toolchain.latexmk,
         engine_flag,
@@ -691,6 +730,7 @@ async def compile_latex_with_self_healing(
         with tempfile.TemporaryDirectory(prefix="pt_latex_build_") as tmp_str:
             build_dir = Path(tmp_str)
             _copy_project_to_sandbox(project_root, build_dir)
+            _remove_stale_main_outputs(build_dir, parsed.project.main_tex)
 
             max_loops = max(1, max_heal_rounds * 2 + 1)
             for _round in range(max_loops):
@@ -706,6 +746,7 @@ async def compile_latex_with_self_healing(
                 )
                 fallback_ids.update(reconstructed.fallback_block_ids)
                 _write_reconstructed_files(reconstructed, build_dir)
+                _remove_stale_main_outputs(build_dir, reconstructed.main_tex)
 
                 # Clean stale aux/log between self-healing retries so old errors don't linger
                 for stale in build_dir.rglob("*"):
@@ -713,7 +754,8 @@ async def compile_latex_with_self_healing(
                         stale.unlink(missing_ok=True)
 
                 total_attempts += 1
-                rc, stdout_txt, stderr_txt = _run_latexmk_once(
+                rc, stdout_txt, stderr_txt = await asyncio.to_thread(
+                    _run_latexmk_once,
                     toolchain=toolchain,
                     build_dir=build_dir,
                     main_tex=reconstructed.main_tex,
@@ -806,7 +848,8 @@ async def compile_latex_with_self_healing(
                     # in case an upstream author warning caused non-zero rc, else switch engine
                     if pdf_built is None or page_count == 0:
                         total_attempts += 1
-                        _rc_f, _out_f, _err_f = _run_latexmk_once(
+                        _rc_f, _out_f, _err_f = await asyncio.to_thread(
+                            _run_latexmk_once,
                             toolchain=toolchain,
                             build_dir=build_dir,
                             main_tex=reconstructed.main_tex,
@@ -915,4 +958,255 @@ async def compile_latex_with_self_healing(
         errors=last_errors,
         warnings_count=last_warnings,
         log_excerpt=last_log_excerpt,
+    )
+
+
+def _select_original_engines(
+    project: LatexProject,
+    toolchain: LatexToolchain,
+) -> list[str]:
+    """Pick engine fallback order for compiling an unmodified original LaTeX project."""
+    main_src = project.source_files.get(project.main_tex)
+    info = analyze_preamble(main_src.content) if main_src is not None else None
+    explicit_fontspec = bool(info is not None and "fontspec" in info.packages)
+    if info is not None and info.has_pdfoutput:
+        preferred = ["pdflatex", "xelatex", "lualatex"]
+    elif info is not None and info.has_luatexja:
+        preferred = ["lualatex", "xelatex", "pdflatex"]
+    elif info is not None and (
+        explicit_fontspec
+        or info.has_xecjk
+        or info.has_ctex
+        or info.has_kotex
+        or info.has_polyglossia
+    ):
+        preferred = ["xelatex", "lualatex", "pdflatex"]
+    else:
+        preferred = ["pdflatex", "xelatex", "lualatex"]
+
+    available_map = {
+        "pdflatex": bool(toolchain.pdflatex),
+        "xelatex": bool(toolchain.xelatex),
+        "lualatex": bool(toolchain.lualatex),
+    }
+    return [eng for eng in preferred if available_map.get(eng)]
+
+
+def _compile_original_latex_sync(
+    project: LatexProject,
+    output_pdf: str | Path,
+    *,
+    timeout_seconds: float,
+    allow_shell_escape: bool,
+    texlive_bin: str | Path | None,
+) -> LatexCompileResult:
+    toolchain = discover_texlive_toolchain(texlive_bin)
+    if not toolchain.has_any_engine:
+        return LatexCompileResult(
+            success=False,
+            mode="original",
+            engine_used="pdflatex",
+            errors=[
+                LatexDiagnostic(
+                    message="TeX Live toolchain (latexmk + pdflatex/xelatex/lualatex) not found.",
+                )
+            ],
+        )
+
+    engines_to_try = _select_original_engines(project, toolchain)
+    if not engines_to_try:
+        return LatexCompileResult(
+            success=False,
+            mode="original",
+            engine_used="pdflatex",
+            errors=[LatexDiagnostic(message="No usable TeX engine found in toolchain.")],
+        )
+
+    project_root = project.root_path
+    out_pdf_target = Path(output_pdf)
+    known_files = set(project.source_files.keys()) | {project.main_tex}
+
+    total_attempts = 0
+    engines_tried: list[str] = []
+    last_errors: list[LatexDiagnostic] = []
+    last_warnings = 0
+    last_log_excerpt = ""
+    best_forced: tuple[bytes, str, int, list[LatexDiagnostic], int, str] | None = None
+    deadline = time.monotonic() + max(5.0, float(timeout_seconds))
+
+    for active_engine in engines_to_try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 2.0:
+            break
+        engines_tried.append(active_engine)
+        with tempfile.TemporaryDirectory(prefix="pt_latex_orig_") as tmp_str:
+            build_dir = Path(tmp_str)
+            _copy_project_to_sandbox(project_root, build_dir)
+            _remove_stale_main_outputs(build_dir, project.main_tex)
+
+            total_attempts += 1
+            rc, stdout_txt, stderr_txt = _run_latexmk_once(
+                toolchain=toolchain,
+                build_dir=build_dir,
+                main_tex=project.main_tex,
+                engine=active_engine,
+                timeout_seconds=remaining,
+                allow_shell_escape=allow_shell_escape,
+                force=False,
+            )
+            pdf_built, _st_built, log_built = _locate_built_artifacts(build_dir, project.main_tex)
+            log_text = (
+                log_built.read_text(encoding="utf-8", errors="replace")
+                if log_built is not None
+                else ""
+            )
+            combined_log = (log_text + "\n" + stdout_txt + "\n" + stderr_txt).strip()
+            diags, warn_count = parse_latex_log_errors(
+                combined_log,
+                build_dir=build_dir,
+                known_files=known_files,
+                main_tex=project.main_tex,
+                reconstructed=None,
+            )
+            last_errors = diags
+            last_warnings = warn_count
+            last_log_excerpt = combined_log[-3000:]
+
+            page_count = _verify_pdf_readable(pdf_built) if pdf_built is not None else 0
+            if rc == 0 and page_count > 0 and pdf_built is not None:
+                final_pdf = _atomic_copy_output(pdf_built, out_pdf_target)
+                return LatexCompileResult(
+                    success=True,
+                    mode="original",
+                    engine_used=active_engine,
+                    engines_tried=engines_tried,
+                    compile_attempts=total_attempts,
+                    forced_pass=False,
+                    pdf_path=str(final_pdf),
+                    page_count=page_count,
+                    errors=[],
+                    warnings_count=warn_count,
+                    log_excerpt=last_log_excerpt,
+                )
+
+            # Engine-independent missing documentclass cannot be cured by `-f` or other engines
+            if _MISSING_CLASS_RE.search(combined_log):
+                break
+
+            remaining_f = deadline - time.monotonic()
+            if page_count == 0 and rc != -1 and remaining_f > 2.0:
+                total_attempts += 1
+                _rc_f, out_f, err_f = _run_latexmk_once(
+                    toolchain=toolchain,
+                    build_dir=build_dir,
+                    main_tex=project.main_tex,
+                    engine=active_engine,
+                    timeout_seconds=remaining_f,
+                    allow_shell_escape=allow_shell_escape,
+                    force=True,
+                )
+                pdf_built, _st_built, log_built = _locate_built_artifacts(
+                    build_dir, project.main_tex
+                )
+                if log_built is not None:
+                    log_text = log_built.read_text(encoding="utf-8", errors="replace")
+                combined_log = (log_text + "\n" + out_f + "\n" + err_f).strip()
+                diags, warn_count = parse_latex_log_errors(
+                    combined_log,
+                    build_dir=build_dir,
+                    known_files=known_files,
+                    main_tex=project.main_tex,
+                    reconstructed=None,
+                )
+                last_errors = diags
+                last_warnings = warn_count
+                last_log_excerpt = combined_log[-3000:]
+                page_count = _verify_pdf_readable(pdf_built) if pdf_built is not None else 0
+
+            if page_count > 0 and pdf_built is not None:
+                if not diags:
+                    final_pdf = _atomic_copy_output(pdf_built, out_pdf_target)
+                    return LatexCompileResult(
+                        success=True,
+                        mode="original",
+                        engine_used=active_engine,
+                        engines_tried=engines_tried,
+                        compile_attempts=total_attempts,
+                        forced_pass=True,
+                        pdf_path=str(final_pdf),
+                        page_count=page_count,
+                        errors=diags,
+                        warnings_count=warn_count,
+                        log_excerpt=last_log_excerpt,
+                    )
+                if best_forced is None or (len(diags), -page_count) < (
+                    len(best_forced[3]),
+                    -best_forced[2],
+                ):
+                    best_forced = (
+                        pdf_built.read_bytes(),
+                        active_engine,
+                        page_count,
+                        diags,
+                        warn_count,
+                        last_log_excerpt,
+                    )
+
+    if best_forced is not None:
+        raw_bytes, best_eng, best_pages, best_diags, best_warns, best_log = best_forced
+        with tempfile.TemporaryDirectory(prefix="pt_latex_orig_fb_") as fb_tmp:
+            fb_file = Path(fb_tmp) / "forced.pdf"
+            fb_file.write_bytes(raw_bytes)
+            final_pdf = _atomic_copy_output(fb_file, out_pdf_target)
+        return LatexCompileResult(
+            success=True,
+            mode="original",
+            engine_used=best_eng,
+            engines_tried=engines_tried,
+            compile_attempts=total_attempts,
+            forced_pass=True,
+            pdf_path=str(final_pdf),
+            page_count=best_pages,
+            errors=best_diags,
+            warnings_count=best_warns,
+            log_excerpt=best_log,
+        )
+
+    return LatexCompileResult(
+        success=False,
+        mode="original",
+        engine_used=engines_tried[-1] if engines_tried else engines_to_try[0],
+        engines_tried=engines_tried,
+        compile_attempts=total_attempts,
+        forced_pass=False,
+        pdf_path=None,
+        page_count=0,
+        errors=last_errors,
+        warnings_count=last_warnings,
+        log_excerpt=last_log_excerpt,
+    )
+
+
+async def compile_original_latex_project(
+    project: LatexProject,
+    output_pdf: str | Path,
+    *,
+    timeout_seconds: float = 120.0,
+    allow_shell_escape: bool = False,
+    texlive_bin: str | Path | None = None,
+) -> LatexCompileResult:
+    """Compile an unmodified original ``LatexProject`` in an isolated sandbox directory.
+
+    Automatically selects engine order (``pdflatex`` / ``xelatex`` / ``lualatex``) based on
+    preamble directives without altering any source files or system TeX configuration.
+    Best-effort: returns ``LatexCompileResult(success=False, ...)`` rather than raising if
+    compilation fails.
+    """
+    return await asyncio.to_thread(
+        _compile_original_latex_sync,
+        project,
+        output_pdf,
+        timeout_seconds=timeout_seconds,
+        allow_shell_escape=allow_shell_escape,
+        texlive_bin=texlive_bin,
     )

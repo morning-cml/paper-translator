@@ -9,7 +9,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.api.schemas import ConfigUpdateRequest
 from app.api.security import SecurityConfig, get_security_config, mask_api_key, require_auth
-from app.config import PROVIDER_DEFAULTS, save_config_db
+from app.config import (
+    DEEPSEEK_LOCKED_MODEL,
+    PROVIDER_DEFAULTS,
+    resolve_deepseek_flash_pricing,
+    save_config_db,
+)
 from app.languages import SUPPORTED_LANGUAGES
 from app.services.workbench import WorkbenchService
 
@@ -31,6 +36,7 @@ def _serialize_redacted_config(wb: WorkbenchService) -> dict[str, Any]:
     raw["vlm_api_key"] = ""
     raw["vlm_api_key_set"] = has_vlm_key
     raw["vlm_api_key_masked"] = mask_api_key(cfg.vlm_api_key) if has_vlm_key else ""
+    raw.update(cfg.resolve_effective_pricing())
     return raw
 
 
@@ -40,7 +46,7 @@ async def health_check(request: Request) -> dict[str, Any]:
     frontend_ready = bool(frontend_dist and (frontend_dist / "index.html").is_file())
     return {
         "status": "ok",
-        "version": "0.1.0",
+        "version": getattr(request.app, "version", "2.0.0"),
         "frontend_ready": frontend_ready,
     }
 
@@ -64,11 +70,16 @@ async def get_config(
     cfg_dict = await asyncio.to_thread(_serialize_redacted_config, wb)
     return {
         "config": cfg_dict,
+        "deepseek_pricing": resolve_deepseek_flash_pricing().model_dump(mode="json"),
         "providers": {
             **PROVIDER_DEFAULTS,
             "mock": {
                 "base_url": "https://mock.local/v1",
                 "model": "mock-academic-v2",
+                "models": ["mock-academic-v2"],
+                "locked_model": False,
+                "allow_custom_model": True,
+                "currency": "USD",
                 "api_key_env": "",
                 "base_url_env": "",
                 "model_env": "",
@@ -158,6 +169,23 @@ async def update_config(
             if "model" not in clean_updates:
                 clean_updates["model"] = spec["model"]
 
+    # Determine whether pricing is being explicitly reset to auto or manually overridden
+    reset_pricing_to_auto = body.price_manual_override is False
+    if reset_pricing_to_auto:
+        clean_updates["price_manual_override"] = False
+        for pk in (
+            "price_per_million_input",
+            "price_per_million_output",
+            "price_per_million_cached_input",
+        ):
+            clean_updates.pop(pk, None)
+    elif body.price_manual_override is True or (
+        "price_per_million_input" in clean_updates
+        or "price_per_million_output" in clean_updates
+        or "price_per_million_cached_input" in clean_updates
+    ):
+        clean_updates["price_manual_override"] = True
+
     def _apply() -> dict[str, Any]:
         prev_cfg = wb.load_effective_config()
         prev_db = wb.db.load_config_dict()
@@ -168,6 +196,8 @@ async def update_config(
         prev_vlm_eff_url = str(prev_vlm_conn["base_url"]).strip().rstrip("/").lower()
 
         next_main_prov = str(clean_updates.get("provider") or prev_main_prov).strip().lower()
+        if next_main_prov == "deepseek":
+            clean_updates["model"] = DEEPSEEK_LOCKED_MODEL
         next_main_url = (
             str(clean_updates["base_url"]).strip().rstrip("/").lower()
             if "base_url" in clean_updates
@@ -182,6 +212,29 @@ async def update_config(
             next_vlm_eff_prov = (prev_cfg.vlm_provider or next_main_prov).strip().lower()
 
         keys_to_delete: set[str] = set(clear_optional_vlm_keys)
+
+        if reset_pricing_to_auto:
+            keys_to_delete.update(
+                {
+                    "price_per_million_input",
+                    "price_per_million_output",
+                    "price_per_million_cached_input",
+                }
+            )
+            if next_main_prov == "deepseek":
+                clean_updates["price_currency"] = "CNY"
+
+        # Prevent old provider pricing from bleeding across provider switches
+        if next_main_prov != prev_main_prov:
+            for pk in (
+                "price_per_million_input",
+                "price_per_million_output",
+                "price_per_million_cached_input",
+                "price_currency",
+                "price_manual_override",
+            ):
+                if pk not in clean_updates:
+                    keys_to_delete.add(pk)
 
         # Prevent leaking an old provider's or old host's persisted DB API key (#23)
         if (

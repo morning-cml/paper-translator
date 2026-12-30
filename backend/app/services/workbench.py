@@ -45,13 +45,24 @@ from app.tracks.formats.pipeline import (
     parse_format_to_ir,
     write_format_from_ir,
 )
+from app.tracks.latex.alignment import (
+    DocumentAlignment,
+    build_document_alignment,
+    pdf_file_fingerprint,
+)
+from app.tracks.latex.compiler import (
+    _verify_pdf_readable,
+    compile_original_latex_project,
+)
 from app.tracks.latex.loader import (
     LatexProject,
+    download_arxiv_pdf,
     is_arxiv_reference,
     load_arxiv_project,
     load_latex_project,
+    parse_arxiv_id,
 )
-from app.tracks.latex.parser import parse_latex_project
+from app.tracks.latex.parser import ParsedLatexDocument, parse_latex_project
 from app.tracks.latex.pipeline import LatexPipelineOptions, TrackALatexPipeline
 from app.tracks.latex.synctex import SyncTexIndex
 from app.tracks.pdf.extractor import PdfExtractionOptions, extract_pdf_to_ir
@@ -74,11 +85,95 @@ from app.tracks.pdf.vlm import (
 )
 
 from .events import EventBus
-from .workspace import JobArtifactManifest, WorkbenchWorkspace
+from .workspace import (
+    LATEX_BILINGUAL_LAYOUTS,
+    PDF_BILINGUAL_LAYOUTS,
+    JobArtifactManifest,
+    JobBilingualLayout,
+    WorkbenchWorkspace,
+)
 
 LLMClientFactory = Callable[[AppConfig, WorkbenchDB], AsyncLLMClient]
 
 _LATEX_EXTENSIONS: frozenset[str] = frozenset({".tex", ".gz", ".tgz", ".zip"})
+_KNOWN_COMPOUND_SUFFIXES: tuple[str, ...] = (
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tex.gz",
+)
+_KNOWN_SINGLE_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".pdf",
+        ".tex",
+        ".tgz",
+        ".gz",
+        ".zip",
+        ".tar",
+        *EXTENSION_TO_TRACK.keys(),
+    }
+)
+
+
+def _canonical_arxiv_id(raw_ref: str | None) -> str | None:
+    if not raw_ref:
+        return None
+    try:
+        return parse_arxiv_id(raw_ref)
+    except ValueError:
+        return None
+
+
+def _strip_known_file_suffix(name: str) -> str:
+    """Strip only known document/archive suffixes so dotted IDs like `2612.47188` stay intact."""
+    cleaned = name.strip()
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    for suf in _KNOWN_COMPOUND_SUFFIXES:
+        if lower.endswith(suf) and len(cleaned) > len(suf):
+            return cleaned[: -len(suf)]
+    ext = Path(cleaned).suffix.lower()
+    if ext in _KNOWN_SINGLE_SUFFIXES and len(cleaned) > len(ext):
+        return cleaned[: -len(ext)]
+    return cleaned
+
+
+def _has_known_file_suffix(name: str) -> bool:
+    cleaned = name.strip().lower()
+    if not cleaned:
+        return False
+    if any(cleaned.endswith(suf) for suf in _KNOWN_COMPOUND_SUFFIXES):
+        return True
+    return Path(cleaned).suffix.lower() in _KNOWN_SINGLE_SUFFIXES
+
+
+def _default_job_title(source_name: str, arxiv_ref: str | None = None) -> str:
+    """Build a safe initial job title that NEVER truncates arXiv IDs via `Path.stem`."""
+    arxiv_id = _canonical_arxiv_id(arxiv_ref)
+    if not arxiv_id and not _has_known_file_suffix(source_name):
+        arxiv_id = _canonical_arxiv_id(source_name)
+    if arxiv_id:
+        return f"arXiv:{arxiv_id}"
+    return _strip_known_file_suffix(source_name) or source_name.strip()
+
+
+def _is_meaningful_extracted_title(title: str | None, arxiv_id: str | None = None) -> bool:
+    """Reject empty, bare-year, or truncated-arXiv-prefix titles extracted from metadata."""
+    cleaned = " ".join((title or "").split()).strip()
+    if not cleaned:
+        return False
+    if cleaned.isdigit() and len(cleaned) <= 4:
+        return False
+    if arxiv_id:
+        bare = cleaned[6:].strip() if cleaned.lower().startswith("arxiv:") else cleaned
+        if bare != arxiv_id and (
+            arxiv_id.startswith(f"{bare}.")
+            or arxiv_id.startswith(f"{bare}/")
+            or ("/" in arxiv_id and bare == arxiv_id.split("/", 1)[1])
+        ):
+            return False
+    return True
 _NON_TRANSLATABLE_TYPES: frozenset[BlockType] = frozenset(
     {
         BlockType.EQUATION_DISPLAY,
@@ -98,7 +193,7 @@ class JobSubmissionOptions(BaseModel):
     domain: str = "auto"
     pause_for_glossary_review: bool = False
     enable_critic: bool = False
-    bilingual_layout: BilingualLayout = "side_by_side"
+    bilingual_layout: JobBilingualLayout = "side_by_side"
     output_mode: str = "dual_pdf"
     enable_yolo: bool = True
     enable_ocr: bool = True
@@ -149,6 +244,9 @@ def default_llm_client_factory(cfg: AppConfig, db: WorkbenchDB) -> AsyncLLMClien
             target_lang=cfg.target_lang,
             ledger=ledger,
         )
+    is_auto_deepseek = (
+        cfg.provider.strip().lower() == "deepseek" and not cfg.price_manual_override
+    )
     return OpenAICompatibleLLMClient(
         api_key=cfg.api_key,
         base_url=cfg.base_url,
@@ -164,7 +262,9 @@ def default_llm_client_factory(cfg: AppConfig, db: WorkbenchDB) -> AsyncLLMClien
         verify_ssl=cfg.verify_ssl,
         price_per_million_input=cfg.price_per_million_input,
         price_per_million_output=cfg.price_per_million_output,
+        price_per_million_cached_input=cfg.price_per_million_cached_input,
         price_currency=cfg.price_currency,
+        auto_deepseek_pricing=is_auto_deepseek,
         db=db,
         ledger=ledger,
     )
@@ -467,6 +567,23 @@ class WorkbenchService:
     # Unified Job Submission
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _validate_bilingual_layout(
+        track: TrackType,
+        layout: JobBilingualLayout,
+    ) -> JobBilingualLayout:
+        if track == TrackType.LATEX:
+            if layout in LATEX_BILINGUAL_LAYOUTS:
+                return layout
+            raise ValueError(f"Unsupported Track A bilingual_layout: {layout!r}")
+        if layout == "latex_inline":
+            raise ValueError(
+                "Layout 'latex_inline' is only supported for Track A LaTeX jobs."
+            )
+        if layout in PDF_BILINGUAL_LAYOUTS:
+            return layout
+        raise ValueError(f"Unsupported bilingual_layout: {layout!r}")
+
     def _create_job_and_manifest(
         self,
         *,
@@ -495,10 +612,11 @@ class WorkbenchService:
         eff_enable_vlm = (
             bool(options.enable_vlm) if options.enable_vlm is not None else bool(cfg.enable_vlm)
         )
+        eff_layout = self._validate_bilingual_layout(track, options.bilingual_layout)
         cfg_snap = cfg.redacted_dict()
         cfg_snap.update(
             {
-                "bilingual_layout": options.bilingual_layout,
+                "bilingual_layout": eff_layout,
                 "output_mode": options.output_mode,
                 "enable_yolo": options.enable_yolo,
                 "enable_ocr": options.enable_ocr,
@@ -517,16 +635,22 @@ class WorkbenchService:
             domain=cfg.domain,
             config_snapshot=cfg_snap,
         )
+        canonical_arxiv = _canonical_arxiv_id(arxiv_ref)
+        explicit_title = (options.title or "").strip()
+        initial_title = explicit_title or _default_job_title(
+            source_name, canonical_arxiv or arxiv_ref
+        )
         manifest = JobArtifactManifest(
             job_id=job_id,
             doc_id=job.doc_id,
             track=track,
-            title=options.title or Path(source_name).stem or source_name,
+            title=initial_title,
+            title_is_user_defined=bool(explicit_title),
             source_name=source_name,
             source_path=source_path,
-            arxiv_ref=arxiv_ref,
+            arxiv_ref=canonical_arxiv or arxiv_ref,
             original_pdf_path=source_path if track == TrackType.PDF else None,
-            bilingual_layout=options.bilingual_layout,
+            bilingual_layout=eff_layout,
             output_mode=options.output_mode,
             enable_yolo=options.enable_yolo,
             enable_ocr=options.enable_ocr,
@@ -539,7 +663,12 @@ class WorkbenchService:
             "job_created",
             job_id=job_id,
             doc_id=job.doc_id,
-            data={"status": job.status.value, "track": track.value, "title": manifest.title},
+            data={
+                "status": job.status.value,
+                "track": track.value,
+                "title": manifest.title,
+                "arxiv_ref": manifest.arxiv_ref,
+            },
         )
         self._wake_queue()
         return job, manifest
@@ -555,6 +684,7 @@ class WorkbenchService:
         opts = options or JobSubmissionOptions()
         safe_name = self.path_whitelist.sanitize_filename(filename)
         track = detect_track_for_filename(safe_name)
+        self._validate_bilingual_layout(track, opts.bilingual_layout)
         if not payload:
             raise ValueError("Uploaded file is empty.")
         job_id = f"job_{uuid.uuid4().hex[:12]}"
@@ -580,16 +710,17 @@ class WorkbenchService:
         ref = arxiv_ref.strip()
         if not is_arxiv_reference(ref):
             raise ValueError(f"Invalid arXiv identifier or URL: {arxiv_ref!r}")
+        canonical_id = parse_arxiv_id(ref)
         opts = options or JobSubmissionOptions()
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         return await asyncio.to_thread(
             self._create_job_and_manifest,
             job_id=job_id,
             track=TrackType.LATEX,
-            source_name=ref,
-            source_path=ref,
+            source_name=canonical_id,
+            source_path=canonical_id,
             options=opts,
-            arxiv_ref=ref,
+            arxiv_ref=canonical_id,
         )
 
     async def submit_local_path(
@@ -604,6 +735,7 @@ class WorkbenchService:
         track = (
             TrackType.LATEX if resolved.is_dir() else detect_track_for_filename(resolved.name)
         )
+        self._validate_bilingual_layout(track, opts.bilingual_layout)
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         return await asyncio.to_thread(
             self._create_job_and_manifest,
@@ -893,8 +1025,19 @@ class WorkbenchService:
         manifest: JobArtifactManifest,
     ) -> None:
         manifest.doc_id = doc.doc_id
-        if doc.metadata.title and not manifest.title:
-            manifest.title = doc.metadata.title
+        arxiv_id = _canonical_arxiv_id(manifest.arxiv_ref) or _canonical_arxiv_id(
+            manifest.source_name
+        )
+        extracted_title = " ".join((doc.metadata.title or "").split()).strip()
+        if _is_meaningful_extracted_title(extracted_title, arxiv_id=arxiv_id) and (
+            not manifest.title_is_user_defined or not manifest.title.strip()
+        ):
+            manifest.title = extracted_title
+        elif not _is_meaningful_extracted_title(manifest.title, arxiv_id=arxiv_id):
+            manifest.title = _default_job_title(
+                manifest.source_name or manifest.source_path,
+                manifest.arxiv_ref,
+            )
         self.job_store.update_job(
             job_id,
             doc_id=doc.doc_id,
@@ -1160,17 +1303,52 @@ class WorkbenchService:
             data={"status": final_status.value, "qa_summary": qa_summary},
         )
 
+    @staticmethod
+    def _has_valid_pdf_file(raw_path: str | None) -> bool:
+        if not raw_path:
+            return False
+        p = Path(raw_path)
+        return p.is_file() and _verify_pdf_readable(p) > 0
+
+    def _latex_artifact_stem(
+        self,
+        job_id: str,
+        manifest: JobArtifactManifest,
+        project: LatexProject | None = None,
+    ) -> str:
+        raw_stem: str | None = None
+        if project is not None and project.arxiv_id:
+            raw_stem = project.arxiv_id.replace("/", "_")
+        elif manifest.arxiv_ref:
+            try:
+                raw_stem = parse_arxiv_id(manifest.arxiv_ref).replace("/", "_")
+            except ValueError:
+                raw_stem = manifest.arxiv_ref.replace("/", "_")
+        elif project is not None and project.main_tex:
+            raw_stem = Path(project.main_tex).stem
+        elif manifest.latex_main_tex:
+            raw_stem = Path(manifest.latex_main_tex).stem
+        else:
+            raw_stem = Path(manifest.source_name or manifest.source_path).stem or job_id
+        return self.path_whitelist.sanitize_filename(raw_stem or job_id, default_name=job_id)
+
     async def _load_or_restore_latex_project(
         self,
         manifest: JobArtifactManifest,
         out_dir: Path,
         main_tex: str | None = None,
     ) -> LatexProject:
+        parsed_arxiv_id: str | None = None
+        if manifest.arxiv_ref:
+            with contextlib.suppress(ValueError):
+                parsed_arxiv_id = parse_arxiv_id(manifest.arxiv_ref)
+
         if manifest.latex_project_root and Path(manifest.latex_project_root).exists():
             return await asyncio.to_thread(
                 load_latex_project,
                 manifest.latex_project_root,
                 main_tex=manifest.latex_main_tex or main_tex,
+                arxiv_id=parsed_arxiv_id,
             )
         if manifest.arxiv_ref and not Path(manifest.source_path).exists():
             proj = await load_arxiv_project(
@@ -1189,10 +1367,316 @@ class WorkbenchService:
                 src_path,
                 work_dir=unpack_dir,
                 main_tex=main_tex,
+                arxiv_id=parsed_arxiv_id,
             )
         manifest.latex_project_root = str(proj.root_dir)
         manifest.latex_main_tex = proj.main_tex
         return proj
+
+    async def _acquire_latex_original_pdf(
+        self,
+        *,
+        manifest: JobArtifactManifest,
+        project: LatexProject,
+        out_dir: Path,
+        stem: str,
+        try_arxiv_download: bool = True,
+        try_compile_fallback: bool = True,
+    ) -> tuple[str | None, list[str]]:
+        """Hybrid best-effort original PDF acquisition for Track A (never fails translation)."""
+        if await asyncio.to_thread(self._has_valid_pdf_file, manifest.original_pdf_path):
+            return manifest.original_pdf_path, []
+
+        orig_target = out_dir / f"{stem}_original.pdf"
+        acq_warnings: list[str] = []
+
+        arxiv_ref = project.arxiv_id or manifest.arxiv_ref
+        if try_arxiv_download and arxiv_ref:
+            try:
+                saved_pdf = await download_arxiv_pdf(
+                    arxiv_ref,
+                    orig_target,
+                    client=self.http_client,
+                )
+                manifest.original_pdf_path = str(saved_pdf)
+                return str(saved_pdf), []
+            except Exception as exc:
+                acq_warnings.append(
+                    f"arXiv official PDF download failed ({exc}); "
+                    "falling back to local original LaTeX compilation."
+                )
+
+        if try_compile_fallback:
+            try:
+                orig_res = await compile_original_latex_project(project, orig_target)
+                if (
+                    orig_res.success
+                    and orig_res.pdf_path
+                    and await asyncio.to_thread(self._has_valid_pdf_file, orig_res.pdf_path)
+                ):
+                    manifest.original_pdf_path = orig_res.pdf_path
+                    return orig_res.pdf_path, acq_warnings
+                acq_warnings.append(
+                    f"Original LaTeX PDF compile unavailable "
+                    f"({orig_res.error_summary or 'compilation failed'})."
+                )
+            except Exception as exc:
+                acq_warnings.append(
+                    f"Original LaTeX PDF compile failed ({type(exc).__name__}: {exc})."
+                )
+
+        return None, acq_warnings
+
+    async def _compile_latex_inline_bilingual(
+        self,
+        *,
+        job: JobRecord,
+        manifest: JobArtifactManifest,
+        out_dir: Path,
+        stem: str,
+        parsed: ParsedLatexDocument | None = None,
+        brain: TranslationBrain | None = None,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Compile Track A source-inline bilingual PDF (`latex_inline`)."""
+        owns_client = False
+        llm_client: AsyncLLMClient | None = None
+        active_brain = brain
+        active_parsed = parsed
+        cfg = self._build_job_config(job, manifest)
+        src_lang = cfg.source_lang if cfg.source_lang != "auto" else "en"
+        try:
+            if active_brain is None:
+                llm_client = self.llm_client_factory(cfg, self.db)
+                owns_client = True
+                active_brain = TranslationBrain(db=self.db, config=cfg, llm_client=llm_client)
+            if active_parsed is None:
+                _, _, saved_doc = await asyncio.to_thread(self._load_job_context, job.job_id)
+                project = await self._load_or_restore_latex_project(
+                    manifest, out_dir, main_tex=manifest.latex_main_tex
+                )
+                active_parsed = await asyncio.to_thread(
+                    parse_latex_project,
+                    project,
+                    source_lang=src_lang,
+                    target_lang=job.target_lang,
+                )
+                await asyncio.to_thread(
+                    _sync_translations_onto_doc,
+                    active_parsed.doc,
+                    saved_doc,
+                    self.override_store,
+                    job.target_lang,
+                )
+            latex_pipeline = TrackALatexPipeline(active_brain)
+            res = await latex_pipeline.compile_parsed(
+                active_parsed,
+                out_dir,
+                options=LatexPipelineOptions(
+                    source_lang=src_lang,
+                    target_lang=job.target_lang,
+                    main_tex=active_parsed.project.main_tex,
+                    build_translated=False,
+                    build_bilingual=True,
+                    save_ir_json=False,
+                ),
+                output_stem=stem,
+            )
+        finally:
+            if owns_client and llm_client is not None:
+                with contextlib.suppress(Exception):
+                    await llm_client.aclose()
+
+        if (
+            res.bilingual_compile
+            and res.bilingual_compile.success
+            and res.bilingual_compile.pdf_path
+        ):
+            return (
+                res.bilingual_compile.pdf_path,
+                res.bilingual_synctex_json_path,
+                None,
+            )
+        err = (
+            res.bilingual_compile.error_summary
+            if res.bilingual_compile
+            else "Bilingual LaTeX compilation failed."
+        )
+        return None, None, err or "Bilingual LaTeX compilation failed."
+
+    def _ensure_track_a_alignment_sync(
+        self,
+        *,
+        job_id: str,
+        manifest: JobArtifactManifest,
+        orig_pdf_path: str | Path | None = None,
+        tr_pdf_path: str | Path | None = None,
+        doc: DocumentIR | None = None,
+        synctex_index: SyncTexIndex | None = None,
+        synctex_path: str | Path | None = None,
+    ) -> DocumentAlignment | None:
+        """Compute or load cached content alignment between Track A original & translated PDFs."""
+        if manifest.track != TrackType.LATEX:
+            return None
+        orig_raw = orig_pdf_path or manifest.original_pdf_path
+        tr_raw = tr_pdf_path or manifest.translated_pdf_path
+        if not orig_raw or not tr_raw:
+            return None
+        orig_p = Path(orig_raw)
+        tr_p = Path(tr_raw)
+        if not orig_p.is_file() or not tr_p.is_file():
+            return None
+
+        try:
+            orig_fp = pdf_file_fingerprint(orig_p)
+            tr_fp = pdf_file_fingerprint(tr_p)
+        except OSError:
+            return None
+
+        out_dir = self.workspace.output_dir_for_job(job_id)
+        stem = self._latex_artifact_stem(job_id, manifest)
+        cache_path = (
+            Path(manifest.alignment_json_path)
+            if manifest.alignment_json_path
+            else (out_dir / f"{stem}_alignment.json")
+        )
+        if cache_path.is_file():
+            with contextlib.suppress(Exception):
+                cached = DocumentAlignment.load_json(cache_path)
+                if (
+                    cached.orig_fingerprint == orig_fp
+                    and cached.tr_fingerprint == tr_fp
+                    and cached.orig_num_pages > 0
+                    and cached.tr_num_pages > 0
+                ):
+                    manifest.alignment_json_path = str(cache_path)
+                    return cached
+
+        active_doc = doc
+        if active_doc is None and manifest.ir_json_path and Path(manifest.ir_json_path).is_file():
+            with contextlib.suppress(Exception):
+                active_doc = DocumentIR.load_json(manifest.ir_json_path)
+
+        active_st = synctex_index
+        st_candidate = synctex_path or manifest.synctex_json_path
+        if active_st is None and st_candidate and Path(st_candidate).is_file():
+            with contextlib.suppress(Exception):
+                active_st = SyncTexIndex.load_json(st_candidate)
+
+        try:
+            alignment = build_document_alignment(
+                orig_p,
+                tr_p,
+                doc_ir=active_doc,
+                synctex_index=active_st,
+            )
+            saved = alignment.save_json_atomic(cache_path)
+            manifest.alignment_json_path = str(saved)
+            return alignment
+        except Exception:
+            return None
+
+    async def _compose_latex_bilingual_pdf(
+        self,
+        *,
+        job: JobRecord,
+        manifest: JobArtifactManifest,
+        out_dir: Path,
+        stem: str,
+        requested_layout: JobBilingualLayout,
+        tr_pdf_path: str | None,
+        project: LatexProject | None = None,
+        parsed: ParsedLatexDocument | None = None,
+        brain: TranslationBrain | None = None,
+        acquire_original_if_missing: bool = True,
+    ) -> tuple[str | None, list[str]]:
+        """Build Track A bilingual PDF according to `requested_layout` with graceful fallback.
+
+        - For `side_by_side` / `interleaved` / `top_bottom`: composes `original_pdf` +
+          `translated_pdf` via Track B's 2-pass `build_bilingual_pdf`. Acquires `original_pdf`
+          on demand if missing (when `acquire_original_if_missing=True`); if completely
+          unavailable, gracefully falls back to `latex_inline`.
+        - For `latex_inline`: builds the LaTeX source-compiled inline bilingual PDF.
+        """
+        warnings: list[str] = []
+
+        if requested_layout in PDF_BILINGUAL_LAYOUTS:
+            orig_pdf: str | None = None
+            if await asyncio.to_thread(self._has_valid_pdf_file, manifest.original_pdf_path):
+                orig_pdf = manifest.original_pdf_path
+            elif acquire_original_if_missing:
+                active_proj = project
+                if active_proj is None:
+                    active_proj = await self._load_or_restore_latex_project(
+                        manifest, out_dir, main_tex=manifest.latex_main_tex
+                    )
+                orig_pdf, acq_warns = await self._acquire_latex_original_pdf(
+                    manifest=manifest,
+                    project=active_proj,
+                    out_dir=out_dir,
+                    stem=stem,
+                    try_compile_fallback=True,
+                )
+                warnings.extend(acq_warns)
+
+            if orig_pdf and tr_pdf_path and await asyncio.to_thread(
+                self._has_valid_pdf_file, tr_pdf_path
+            ):
+                safe_orig = self.path_whitelist.require_readable(orig_pdf)
+                safe_tr = self.path_whitelist.require_artifact(tr_pdf_path)
+                pdf_layout: BilingualLayout = requested_layout  # type: ignore[assignment]
+                bi_pdf_path = (
+                    out_dir / f"{stem}_bilingual_{pdf_layout}_{job.target_lang}.pdf"
+                )
+                alignment = await asyncio.to_thread(
+                    self._ensure_track_a_alignment_sync,
+                    job_id=job.job_id,
+                    manifest=manifest,
+                    orig_pdf_path=safe_orig,
+                    tr_pdf_path=safe_tr,
+                    doc=parsed.doc if parsed is not None else None,
+                )
+                aligned_pairs: list[tuple[int | None, int | None]] | None = None
+                if alignment is not None and alignment.bilingual_pairs:
+                    aligned_pairs = [
+                        (p.orig_page, p.tr_page) for p in alignment.bilingual_pairs
+                    ]
+                bi_rep = await asyncio.to_thread(
+                    build_bilingual_pdf,
+                    safe_orig,
+                    safe_tr,
+                    bi_pdf_path,
+                    layout=pdf_layout,
+                    page_pairs=aligned_pairs,
+                    font_engine=self.font_engine,
+                )
+                warnings.extend(bi_rep.warnings)
+                manifest.bilingual_layout = pdf_layout
+                manifest.bilingual_pdf_path = bi_rep.output_path
+                manifest.bilingual_output_path = bi_rep.output_path
+                manifest.bilingual_synctex_json_path = None
+                return bi_rep.output_path, warnings
+
+            warnings.append(
+                "Original PDF unavailable for Track A PDF composition; "
+                "falling back to LaTeX inline bilingual PDF (latex_inline)."
+            )
+
+        bi_pdf, bi_st, err_msg = await self._compile_latex_inline_bilingual(
+            job=job,
+            manifest=manifest,
+            out_dir=out_dir,
+            stem=stem,
+            parsed=parsed,
+            brain=brain,
+        )
+        if bi_pdf is not None:
+            manifest.bilingual_layout = "latex_inline"
+            manifest.bilingual_pdf_path = bi_pdf
+            manifest.bilingual_output_path = bi_pdf
+            manifest.bilingual_synctex_json_path = bi_st
+            return bi_pdf, warnings
+        warnings.append(err_msg or "Bilingual LaTeX compilation failed.")
+        return None, warnings
 
     async def _run_latex_track(
         self,
@@ -1208,6 +1692,23 @@ class WorkbenchService:
     ) -> None:
         main_tex = job.config_snapshot.get("main_tex")
         project = await self._load_or_restore_latex_project(manifest, out_dir, main_tex=main_tex)
+        stem = self._latex_artifact_stem(job.job_id, manifest, project)
+
+        # For arXiv tasks, fetch official arXiv PDF alongside e-print source bundle ONCE;
+        # download failure is non-fatal and automatically falls back to local original compile.
+        early_orig_warnings: list[str] = []
+        arxiv_pdf_attempted = False
+        if project.arxiv_id or manifest.arxiv_ref:
+            arxiv_pdf_attempted = True
+            _orig_p, early_orig_warnings = await self._acquire_latex_original_pdf(
+                manifest=manifest,
+                project=project,
+                out_dir=out_dir,
+                stem=stem,
+                try_arxiv_download=True,
+                try_compile_fallback=False,
+            )
+
         src_lang = cfg.source_lang if cfg.source_lang != "auto" else "en"
         parsed = await asyncio.to_thread(
             parse_latex_project,
@@ -1227,9 +1728,6 @@ class WorkbenchService:
                 cfg.target_lang,
             )
 
-        stem = (
-            project.arxiv_id.replace("/", "_") if project.arxiv_id else Path(project.main_tex).stem
-        )
         ir_path = out_dir / f"{stem}_ir.json"
         await asyncio.to_thread(parsed.doc.save_json_atomic, ir_path)
         manifest.ir_json_path = str(ir_path)
@@ -1269,13 +1767,38 @@ class WorkbenchService:
             doc_id=parsed.doc.doc_id,
             data={"stage": "compile", "track": TrackType.LATEX.value},
         )
+        warnings: list[str] = list(early_orig_warnings)
+
+        # Ensure original PDF is acquired (local compile for local LaTeX or arXiv PDF fallback);
+        # best-effort: never fails translation if original compilation fails, and never retries
+        # an arXiv PDF download that already failed above.
+        if not await asyncio.to_thread(self._has_valid_pdf_file, manifest.original_pdf_path):
+            _orig_p, compile_orig_warns = await self._acquire_latex_original_pdf(
+                manifest=manifest,
+                project=project,
+                out_dir=out_dir,
+                stem=stem,
+                try_arxiv_download=not arxiv_pdf_attempted,
+                try_compile_fallback=True,
+            )
+            for w in compile_orig_warns:
+                if w not in warnings:
+                    warnings.append(w)
+
+        active_layout: JobBilingualLayout = (
+            manifest.bilingual_layout  # type: ignore[assignment]
+            if manifest.bilingual_layout in LATEX_BILINGUAL_LAYOUTS
+            else "side_by_side"
+        )
+        compile_inline_now = active_layout == "latex_inline"
+
         latex_pipeline = TrackALatexPipeline(brain)
         compile_opts = LatexPipelineOptions(
             source_lang=src_lang,
             target_lang=cfg.target_lang,
             main_tex=project.main_tex,
             build_translated=True,
-            build_bilingual=True,
+            build_bilingual=compile_inline_now,
             save_ir_json=True,
             save_synctex_json=True,
             save_synctex_gz=True,
@@ -1287,6 +1810,47 @@ class WorkbenchService:
             translation_result=tr_result,
             output_stem=stem,
         )
+
+        tr_pdf = (
+            res.translated_compile.pdf_path
+            if (res.translated_compile and res.translated_compile.success)
+            else None
+        )
+        if res.translated_compile and not res.translated_compile.success:
+            warnings.append(res.translated_compile.error_summary or "LaTeX compile failed.")
+
+        if res.translated_synctex_json_path:
+            manifest.synctex_json_path = res.translated_synctex_json_path
+
+        bi_pdf: str | None = None
+        bi_synctex: str | None = None
+        if compile_inline_now:
+            if res.bilingual_compile and res.bilingual_compile.success:
+                bi_pdf = res.bilingual_compile.pdf_path
+                bi_synctex = res.bilingual_synctex_json_path
+                manifest.bilingual_layout = "latex_inline"
+            elif res.bilingual_compile:
+                warnings.append(
+                    res.bilingual_compile.error_summary or "Bilingual LaTeX compile failed."
+                )
+        elif tr_pdf is not None:
+            bi_pdf, bi_warns = await self._compose_latex_bilingual_pdf(
+                job=job,
+                manifest=manifest,
+                out_dir=out_dir,
+                stem=stem,
+                requested_layout=active_layout,
+                tr_pdf_path=tr_pdf,
+                project=project,
+                parsed=parsed,
+                brain=brain,
+                acquire_original_if_missing=False,
+            )
+            bi_synctex = manifest.bilingual_synctex_json_path
+            for w in bi_warns:
+                if w not in warnings:
+                    warnings.append(w)
+
         bi_html_out = await asyncio.to_thread(
             render_bilingual_html,
             parsed.doc,
@@ -1318,16 +1882,6 @@ class WorkbenchService:
             glossary_matcher=matcher,
         )
 
-        tr_pdf = (
-            res.translated_compile.pdf_path
-            if (res.translated_compile and res.translated_compile.success)
-            else None
-        )
-        bi_pdf = (
-            res.bilingual_compile.pdf_path
-            if (res.bilingual_compile and res.bilingual_compile.success)
-            else None
-        )
         manifest.translated_pdf_path = tr_pdf
         manifest.bilingual_pdf_path = bi_pdf
         manifest.bilingual_reflow_pdf_path = reflow_rep.output_path
@@ -1337,21 +1891,15 @@ class WorkbenchService:
         manifest.bilingual_output_path = bi_pdf
         manifest.ir_json_path = res.ir_json_path or str(ir_path)
         manifest.synctex_json_path = res.translated_synctex_json_path
-        manifest.bilingual_synctex_json_path = res.bilingual_synctex_json_path
+        manifest.bilingual_synctex_json_path = bi_synctex
         manifest.qa_summary = qa_summary
         manifest.failed_block_ids = failed_ids
         manifest.artifact_version += 1
-        warnings: list[str] = []
-        if res.translated_compile and not res.translated_compile.success:
-            warnings.append(res.translated_compile.error_summary or "LaTeX compile failed.")
-        if res.bilingual_compile and not res.bilingual_compile.success:
-            warnings.append(
-                res.bilingual_compile.error_summary or "Bilingual LaTeX compile failed."
-            )
         manifest.warnings = warnings
         await asyncio.to_thread(self.workspace.save_manifest, manifest)
 
-        if res.status == JobStatus.FAILED:
+        compile_failed = (tr_pdf is None) or (bi_pdf is None)
+        if res.status == JobStatus.FAILED or compile_failed:
             await asyncio.to_thread(
                 self.job_store.update_job,
                 job.job_id,
@@ -1725,6 +2273,20 @@ class WorkbenchService:
             }
             for p in doc.pages
         ]
+        alignment_payload: dict[str, Any] | None = None
+        if manifest.track == TrackType.LATEX:
+            align_obj = self._ensure_track_a_alignment_sync(
+                job_id=job_id,
+                manifest=manifest,
+                doc=doc,
+                synctex_index=synctex_index,
+            )
+            if align_obj is not None:
+                alignment_payload = {
+                    "available": True,
+                    **align_obj.model_dump(mode="json"),
+                }
+
         return {
             "job_id": job_id,
             "doc_id": doc.doc_id,
@@ -1733,6 +2295,7 @@ class WorkbenchService:
             "pages": pages,
             "total_blocks": len(items),
             "blocks": items,
+            "alignment": alignment_payload,
         }
 
     async def _partial_writeback(
@@ -1866,11 +2429,13 @@ class WorkbenchService:
                     self.override_store,
                     job.target_lang,
                 )
-                stem = (
-                    project.arxiv_id.replace("/", "_")
-                    if project.arxiv_id
-                    else Path(project.main_tex).stem
+                stem = self._latex_artifact_stem(job.job_id, manifest, project)
+                active_layout: JobBilingualLayout = (
+                    manifest.bilingual_layout  # type: ignore[assignment]
+                    if manifest.bilingual_layout in LATEX_BILINGUAL_LAYOUTS
+                    else "side_by_side"
                 )
+                compile_inline_now = active_layout == "latex_inline"
                 latex_pipeline = TrackALatexPipeline(brain)
                 res = await latex_pipeline.compile_parsed(
                     parsed,
@@ -1880,22 +2445,48 @@ class WorkbenchService:
                         target_lang=job.target_lang,
                         main_tex=project.main_tex,
                         build_translated=True,
-                        build_bilingual=True,
+                        build_bilingual=compile_inline_now,
+                        save_ir_json=False,
                     ),
                     output_stem=stem,
                 )
+                tr_pdf: str | None = None
                 if res.translated_compile and res.translated_compile.success:
-                    manifest.translated_pdf_path = res.translated_compile.pdf_path
-                    manifest.translated_output_path = res.translated_compile.pdf_path
+                    tr_pdf = res.translated_compile.pdf_path
+                    manifest.translated_pdf_path = tr_pdf
+                    manifest.translated_output_path = tr_pdf
                 elif res.translated_compile:
                     warnings.append(res.translated_compile.error_summary or "LaTeX recompile error")
-                if res.bilingual_compile and res.bilingual_compile.success:
-                    manifest.bilingual_pdf_path = res.bilingual_compile.pdf_path
-                    manifest.bilingual_output_path = res.bilingual_compile.pdf_path
+
                 if res.translated_synctex_json_path:
                     manifest.synctex_json_path = res.translated_synctex_json_path
-                if res.bilingual_synctex_json_path:
-                    manifest.bilingual_synctex_json_path = res.bilingual_synctex_json_path
+
+                if compile_inline_now:
+                    if res.bilingual_compile and res.bilingual_compile.success:
+                        manifest.bilingual_pdf_path = res.bilingual_compile.pdf_path
+                        manifest.bilingual_output_path = res.bilingual_compile.pdf_path
+                        manifest.bilingual_layout = "latex_inline"
+                    elif res.bilingual_compile:
+                        warnings.append(
+                            res.bilingual_compile.error_summary
+                            or "Bilingual LaTeX recompile error"
+                        )
+                    if res.bilingual_synctex_json_path:
+                        manifest.bilingual_synctex_json_path = res.bilingual_synctex_json_path
+                elif tr_pdf is not None:
+                    _bi_pdf, bi_warns = await self._compose_latex_bilingual_pdf(
+                        job=job,
+                        manifest=manifest,
+                        out_dir=out_dir,
+                        stem=stem,
+                        requested_layout=active_layout,
+                        tr_pdf_path=tr_pdf,
+                        project=project,
+                        parsed=parsed,
+                        brain=brain,
+                    )
+                    warnings.extend(bi_warns)
+
                 bi_html_out = await asyncio.to_thread(
                     render_bilingual_html,
                     parsed.doc,
@@ -2150,11 +2741,20 @@ class WorkbenchService:
             if temperature is not None:
                 explicit_override["temperature"] = float(temperature)
             if explicit_override:
-                # When switching providers, NEVER bleed the old provider's base_url or model
-                # into the new provider's request (let load_effective_config resolve defaults/env)
+                # When switching providers, NEVER bleed the old provider's base_url, model, or
+                # pricing into the new provider's request (let load_effective_config resolve)
                 drop_keys = {"api_key"}
                 if switching_provider:
-                    drop_keys.add("base_url")
+                    drop_keys.update(
+                        {
+                            "base_url",
+                            "price_per_million_input",
+                            "price_per_million_output",
+                            "price_per_million_cached_input",
+                            "price_currency",
+                            "price_manual_override",
+                        }
+                    )
                     if "model" not in explicit_override:
                         drop_keys.add("model")
                 base_fields = cfg.model_dump(exclude=drop_keys)
@@ -2388,11 +2988,13 @@ class WorkbenchService:
     # ------------------------------------------------------------------
 
     def _safe_artifact_stem(self, job_id: str, manifest: JobArtifactManifest) -> str:
-        raw_stem = (
-            manifest.arxiv_ref.replace("/", "_")
-            if manifest.arxiv_ref
-            else (Path(manifest.source_name or manifest.source_path).stem or job_id)
-        )
+        if manifest.arxiv_ref:
+            try:
+                raw_stem = parse_arxiv_id(manifest.arxiv_ref).replace("/", "_")
+            except ValueError:
+                raw_stem = manifest.arxiv_ref.replace("/", "_")
+        else:
+            raw_stem = Path(manifest.source_name or manifest.source_path).stem or job_id
         return self.path_whitelist.sanitize_filename(raw_stem, default_name=job_id)
 
     async def _build_artifact_locked(
@@ -2401,15 +3003,23 @@ class WorkbenchService:
         manifest: JobArtifactManifest,
         artifact_kind: str,
         *,
-        bilingual_layout: BilingualLayout | None = None,
+        bilingual_layout: JobBilingualLayout | None = None,
     ) -> Path:
         """Build `bilingual_pdf` / `bilingual_reflow_pdf` / `bilingual_html` under job lock."""
         job_id = job.job_id
         out_dir = self.workspace.output_dir_for_job(job_id)
-        src_stem = self._safe_artifact_stem(job_id, manifest)
+        src_stem = (
+            self._latex_artifact_stem(job_id, manifest)
+            if manifest.track == TrackType.LATEX
+            else self._safe_artifact_stem(job_id, manifest)
+        )
 
         if artifact_kind == "bilingual_pdf":
             if manifest.track == TrackType.PDF:
+                if bilingual_layout == "latex_inline":
+                    raise ValueError(
+                        "Layout 'latex_inline' is only supported for Track A LaTeX jobs."
+                    )
                 orig_raw = manifest.original_pdf_path or manifest.source_path
                 tr_raw = manifest.translated_pdf_path
                 if not orig_raw or not tr_raw:
@@ -2419,12 +3029,11 @@ class WorkbenchService:
                 src_pdf = self.path_whitelist.require_readable(orig_raw)
                 tr_pdf = self.path_whitelist.require_artifact(tr_raw)
                 bi_layout: BilingualLayout = (
-                    bilingual_layout
-                    if bilingual_layout in {"side_by_side", "interleaved", "top_bottom"}
+                    bilingual_layout  # type: ignore[assignment]
+                    if bilingual_layout in PDF_BILINGUAL_LAYOUTS
                     else (
-                        manifest.bilingual_layout
-                        if manifest.bilingual_layout
-                        in {"side_by_side", "interleaved", "top_bottom"}
+                        manifest.bilingual_layout  # type: ignore[assignment]
+                        if manifest.bilingual_layout in PDF_BILINGUAL_LAYOUTS
                         else "side_by_side"
                     )
                 )
@@ -2444,63 +3053,32 @@ class WorkbenchService:
                 return self.path_whitelist.require_artifact(bi_rep.output_path)
 
             if manifest.track == TrackType.LATEX:
-                _, _, doc = await asyncio.to_thread(self._load_job_context, job_id)
-                cfg = self._build_job_config(job, manifest)
-                llm_client = self.llm_client_factory(cfg, self.db)
-                try:
-                    brain = TranslationBrain(db=self.db, config=cfg, llm_client=llm_client)
-                    project = await self._load_or_restore_latex_project(
-                        manifest, out_dir, main_tex=manifest.latex_main_tex
+                requested_layout: JobBilingualLayout = (
+                    bilingual_layout
+                    if bilingual_layout in LATEX_BILINGUAL_LAYOUTS
+                    else (
+                        manifest.bilingual_layout  # type: ignore[assignment]
+                        if manifest.bilingual_layout in LATEX_BILINGUAL_LAYOUTS
+                        else "side_by_side"
                     )
-                    src_lang = cfg.source_lang if cfg.source_lang != "auto" else "en"
-                    parsed = await asyncio.to_thread(
-                        parse_latex_project,
-                        project,
-                        source_lang=src_lang,
-                        target_lang=job.target_lang,
+                )
+                stem = self._latex_artifact_stem(job_id, manifest)
+                bi_pdf, bi_warns = await self._compose_latex_bilingual_pdf(
+                    job=job,
+                    manifest=manifest,
+                    out_dir=out_dir,
+                    stem=stem,
+                    requested_layout=requested_layout,
+                    tr_pdf_path=manifest.translated_pdf_path,
+                )
+                for w in bi_warns:
+                    if w not in manifest.warnings:
+                        manifest.warnings.append(w)
+                if not bi_pdf:
+                    raise RuntimeError(
+                        "; ".join(bi_warns) or "Bilingual LaTeX PDF generation failed."
                     )
-                    await asyncio.to_thread(
-                        _sync_translations_onto_doc,
-                        parsed.doc,
-                        doc,
-                        self.override_store,
-                        job.target_lang,
-                    )
-                    stem = (
-                        project.arxiv_id.replace("/", "_")
-                        if project.arxiv_id
-                        else Path(project.main_tex).stem
-                    )
-                    latex_pipeline = TrackALatexPipeline(brain)
-                    res = await latex_pipeline.compile_parsed(
-                        parsed,
-                        out_dir,
-                        options=LatexPipelineOptions(
-                            source_lang=src_lang,
-                            target_lang=job.target_lang,
-                            main_tex=project.main_tex,
-                            build_translated=False,
-                            build_bilingual=True,
-                            save_ir_json=False,
-                        ),
-                        output_stem=stem,
-                    )
-                finally:
-                    with contextlib.suppress(Exception):
-                        await llm_client.aclose()
-                if not (res.bilingual_compile and res.bilingual_compile.success):
-                    err_msg = (
-                        res.bilingual_compile.error_summary
-                        if res.bilingual_compile
-                        else "Bilingual LaTeX compilation failed."
-                    )
-                    raise RuntimeError(err_msg or "Bilingual LaTeX compilation failed.")
-                assert res.bilingual_compile.pdf_path is not None
-                manifest.bilingual_pdf_path = res.bilingual_compile.pdf_path
-                manifest.bilingual_output_path = res.bilingual_compile.pdf_path
-                if res.bilingual_synctex_json_path:
-                    manifest.bilingual_synctex_json_path = res.bilingual_synctex_json_path
-                return self.path_whitelist.require_artifact(res.bilingual_compile.pdf_path)
+                return self.path_whitelist.require_artifact(bi_pdf)
 
             raise ValueError(
                 f"Track {manifest.track.value!r} does not support PDF-to-PDF bilingual "
@@ -2538,7 +3116,7 @@ class WorkbenchService:
         job_id: str,
         artifact_kind: str,
         *,
-        bilingual_layout: BilingualLayout | None = None,
+        bilingual_layout: JobBilingualLayout | None = None,
     ) -> tuple[JobRecord, JobArtifactManifest, Path]:
         """Build or regenerate a bilingual PDF / reflow PDF / HTML artifact on demand."""
         if artifact_kind not in {"bilingual_pdf", "bilingual_reflow_pdf", "bilingual_html"}:
@@ -2616,7 +3194,12 @@ class WorkbenchService:
                         and Path(m.translated_pdf_path).is_file()
                     )
                 if m.track == TrackType.LATEX:
-                    return has_ir
+                    return has_ir or bool(
+                        m.original_pdf_path
+                        and Path(m.original_pdf_path).is_file()
+                        and m.translated_pdf_path
+                        and Path(m.translated_pdf_path).is_file()
+                    )
                 return False
 
             if _needs_rebuild(job_peek, manifest_peek):

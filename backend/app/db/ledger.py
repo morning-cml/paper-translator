@@ -15,10 +15,21 @@ def calculate_cost(
     completion_tokens: int,
     price_per_million_input: float,
     price_per_million_output: float,
+    cached_tokens: int = 0,
+    price_per_million_cached_input: float | None = None,
 ) -> float:
-    """Compute API call cost from per-million token prices."""
-    in_cost = (max(0, prompt_tokens) / 1_000_000.0) * max(0.0, price_per_million_input)
-    out_cost = (max(0, completion_tokens) / 1_000_000.0) * max(0.0, price_per_million_output)
+    """Compute API call cost from per-million token prices (including optional cache-hit rate)."""
+    pt = max(0, int(prompt_tokens))
+    ct = max(0, int(completion_tokens))
+    if price_per_million_cached_input is not None:
+        cached = min(pt, max(0, int(cached_tokens)))
+        uncached = pt - cached
+        in_cost = (uncached / 1_000_000.0) * max(0.0, price_per_million_input) + (
+            cached / 1_000_000.0
+        ) * max(0.0, price_per_million_cached_input)
+    else:
+        in_cost = (pt / 1_000_000.0) * max(0.0, price_per_million_input)
+    out_cost = (ct / 1_000_000.0) * max(0.0, price_per_million_output)
     return round(in_cost + out_cost, 8)
 
 
@@ -62,6 +73,7 @@ class TokenLedgerStore:
         cost_usd: float | None = None,
         price_per_million_input: float = 0.0,
         price_per_million_output: float = 0.0,
+        price_per_million_cached_input: float | None = None,
         currency: str = "USD",
         latency_ms: float = 0.0,
         job_id: str = "",
@@ -72,6 +84,7 @@ class TokenLedgerStore:
         pt = max(0, int(prompt_tokens))
         ct = max(0, int(completion_tokens))
         tt = max(0, int(total_tokens)) if total_tokens is not None else (pt + ct)
+        cached = max(0, int(cached_tokens))
         computed_cost = (
             float(cost_usd)
             if cost_usd is not None
@@ -80,6 +93,8 @@ class TokenLedgerStore:
                 completion_tokens=ct,
                 price_per_million_input=price_per_million_input,
                 price_per_million_output=price_per_million_output,
+                cached_tokens=cached,
+                price_per_million_cached_input=price_per_million_cached_input,
             )
         )
         now = utc_now_iso()

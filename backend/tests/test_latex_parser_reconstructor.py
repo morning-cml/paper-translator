@@ -586,3 +586,149 @@ def test_bilingual_multiscript_preamble_and_px_engine_detection() -> None:
         project_texts=[r"\includegraphics[width=360px]{fig.pdf}"],
     )
     assert px_engine == "lualatex"
+
+    # Negative/positive px units in \vspace / \hspace / \setlength also select LuaLaTeX
+    assert (
+        choose_preferred_engine(
+            analyze_preamble(src),
+            target_lang="zh",
+            project_texts=[r"\vspace{-2px}"],
+        )
+        == "lualatex"
+    )
+    assert (
+        choose_preferred_engine(
+            analyze_preamble(src),
+            target_lang="zh",
+            project_texts=[r"\setlength{\tabcolsep}{4px}"],
+        )
+        == "lualatex"
+    )
+    # Ordinary prose mentioning "512px" must NOT force LuaLaTeX
+    assert (
+        choose_preferred_engine(
+            analyze_preamble(src),
+            target_lang="zh",
+            project_texts=["Each rendered panorama has resolution 512px by 1024px."],
+        )
+        == "xelatex"
+    )
+
+
+def test_preamble_maketitle_teaser_hook_and_table_identifier_filter(tmp_path: Path) -> None:
+    """Preamble \\@maketitle teaser includes are parsed; model/metric table IDs stay verbatim."""
+    proj_dir = tmp_path / "teaser_and_tbl"
+    (proj_dir / "fig").mkdir(parents=True)
+    (proj_dir / "fig" / "teaser.tex").write_text(
+        r"""\begin{minipage}{\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{teaser.png}
+  \captionof{figure}{\textbf{Panoramic memory teaser.} Unposed photos initialize a compact scene.}
+  \label{fig:teaser}
+\end{minipage}
+""",
+        encoding="utf-8",
+    )
+    (proj_dir / "main.tex").write_text(
+        r"""\documentclass[10pt,twocolumn]{article}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\title{Imagine a World with an Evolving Panoramic Memory}
+\makeatletter
+\g@addto@macro\@maketitle{\vspace{-12pt}\input{fig/teaser}}
+\makeatother
+\begin{document}
+\maketitle
+\begin{table}[t]
+\centering
+\caption{Evaluation of reconstruction.}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Method & AbsRel$\downarrow$ & Acc.$\downarrow$ & 360Loc & HABI-12K benchmark \\
+\midrule
+Argus~\cite{li2026argus} & 0.125 & 0.364 & 76.2 & 15.5 \\
+PanoVGGT~\cite{guo2026panovggt} & 0.107 & 0.214 & 95.2 & 16.2 \\
+WorldMirror 2.0~\cite{hyworld2026} & 0.110 & 0.220 & 88.0 & 17.1 \\
+Difix3D+~\cite{wu2025difix3d} & 0.095 & 0.180 & 90.1 & 18.0 \\
+Baseline~\cite{base2025} & 0.200 & 0.400 & 60.0 & 12.0 \\
+Before update & 0.150 & 0.300 & 70.0 & 14.3 \\
+Ours + Repair & 0.090 & 0.140 & 98.4 & 19.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{table*}[t]
+\resizebox{\textwidth}{!}{\begin{tabular}{ll}
+Setting & Realsee3D (real) \\
+w/o text condition & 16.67 \\
+\end{tabular}}
+\end{table*}
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    project = load_latex_project(proj_dir)
+    parsed = parse_latex_project(project, source_lang="en", target_lang="zh")
+
+    # 1. Teaser caption attached via \g@addto@macro\@maketitle MUST be extracted & translatable
+    teaser_caps = [
+        b
+        for b in parsed.doc.iter_all_blocks()
+        if b.block_type == BlockType.CAPTION
+        and b.anchors
+        and b.anchors[0].file_path == "fig/teaser.tex"
+    ]
+    assert len(teaser_caps) == 1
+    assert teaser_caps[0].translatable is True
+    assert "Panoramic memory teaser" in teaser_caps[0].plain_text()
+
+    # 2. Proper-noun model/benchmark/metric identifiers in table cells stay non-translatable,
+    #    while genuine prose/headers stay translatable
+    tbl_cells = [
+        b
+        for b in parsed.doc.iter_all_blocks()
+        if parsed.bindings.get(b.block_id) and parsed.bindings[b.block_id].slot_kind == "table_cell"
+    ]
+    by_plain = {b.plain_text().strip(): b.translatable for b in tbl_cells}
+    for non_tr in (
+        "AbsRel",
+        "360Loc",
+        "Argus",
+        "PanoVGGT",
+        "WorldMirror 2.0",
+        "Difix3D+",
+    ):
+        matches = [v for k, v in by_plain.items() if k.startswith(non_tr)]
+        assert matches and all(m is False for m in matches), (non_tr, by_plain)
+
+    for must_tr in (
+        "Method",
+        "HABI-12K benchmark",
+        "Baseline",
+        "Before update",
+        "Ours + Repair",
+        "Setting",
+        "Realsee3D (real)",
+        "w/o text condition",
+    ):
+        matches = [v for k, v in by_plain.items() if k.startswith(must_tr)]
+        assert matches and all(m is True for m in matches), (must_tr, by_plain)
+
+    # 3. Reconstructor wraps ONLY unwrapped top-level tabular in \ptFitBox{...}, NOT \resizebox
+    recon = reconstruct_latex_project(parsed, mode="translated", engine="lualatex")
+    rebuilt_main = recon.files["main.tex"]
+    assert r"\providecommand{\ptFitBox}[1]" in rebuilt_main
+    assert rebuilt_main.count(r"\ptFitBox{\begin{tabular}") == 1
+    assert r"\resizebox{\textwidth}{!}{\begin{tabular}" in rebuilt_main
+    assert r"\resizebox{\textwidth}{!}{\ptFitBox{" not in rebuilt_main
+
+    # 4. Putting the table block in fallback_block_ids cleanly skips \ptFitBox wrapping
+    tables = [b for b in parsed.doc.blocks if b.block_type == BlockType.TABLE]
+    recon_fb = reconstruct_latex_project(
+        parsed,
+        mode="translated",
+        engine="lualatex",
+        fallback_block_ids={t.block_id for t in tables},
+    )
+    assert r"\ptFitBox{\begin{tabular}" not in recon_fb.files["main.tex"]

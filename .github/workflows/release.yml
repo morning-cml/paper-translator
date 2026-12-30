@@ -1,0 +1,317 @@
+name: Build Windows Installer Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Release version (e.g. 2.0.0; defaults to backend/pyproject.toml version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-setup:
+    name: Windows x64 Setup.exe (PyInstaller + Inno Setup 6)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve application version
+        id: meta
+        env:
+          INPUT_APP_VERSION: ${{ inputs.app_version }}
+        run: |
+          $ver = ""
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF_NAME.TrimStart("v", "V")
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_APP_VERSION)) {
+            $ver = $env:INPUT_APP_VERSION.Trim().TrimStart("v", "V")
+          } else {
+            $pyproj = Get-Content -LiteralPath "backend\pyproject.toml" -Raw -Encoding UTF8
+            if ($pyproj -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1].Trim()
+            } else {
+              $ver = "2.0.0"
+            }
+          }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$') {
+            throw "Invalid release version string: $ver"
+          }
+          "app_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "[INFO] Resolved APP_VERSION=$ver"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "backend/pyproject.toml"
+
+      - name: Create isolated project .venv and install backend [dev,build]
+        run: |
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ".\.venv\Scripts\python.exe" -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ".\.venv\Scripts\python.exe" -m pip install -e ".\backend[dev,build]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build frontend production bundle
+        run: |
+          .\scripts\build_frontend.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run lint and core runtime/security tests
+        run: |
+          .\scripts\run_ruff.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\run_pytest.ps1 backend/tests/test_runtime_paths.py backend/tests/test_api_security.py backend/tests/test_config.py backend/tests/test_latex_alignment.py -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is available
+        run: |
+          $isccCandidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $found = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $found) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { $found = $cmd.Source }
+          }
+          if (-not $found) {
+            Write-Host "[INFO] Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $found = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if (-not $found) {
+              $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($cmd) { $found = $cmd.Source }
+            }
+          }
+          if (-not $found) {
+            throw "ISCC.exe (Inno Setup 6) could not be located."
+          }
+          Write-Host "[OK] Using ISCC.exe: $found"
+          "ISCC_EXE=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build PyInstaller --onedir bundle, run --check, and compile Setup.exe
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: |
+          .\scripts\build_exe.ps1 -SkipFrontend -AppVersion "$env:APP_VERSION" -IsccPath "$env:ISCC_EXE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run frozen --headless end-to-end smoke verification
+        run: |
+          $smokeScript = Join-Path $env:RUNNER_TEMP "smoke_frozen_headless.py"
+          @'
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import time
+          from pathlib import Path
+          import httpx
+          import pymupdf
+
+          exe = Path("dist/pyinstaller/PaperTranslator/PaperTranslator.exe").resolve()
+          app_dir = exe.parent
+          assert exe.is_file(), f"Missing frozen exe: {exe}"
+
+          before = {
+              str(p): (p.stat().st_size, p.stat().st_mtime_ns)
+              for p in app_dir.rglob("*")
+              if p.is_file()
+          }
+
+          with tempfile.TemporaryDirectory(prefix="pt_ci_headless_") as tmp_data:
+              env = os.environ.copy()
+              env["PAPER_TRANSLATOR_DATA_DIR"] = tmp_data
+              proc = subprocess.Popen(
+                  [str(exe), "--headless", "--port", "0"],
+                  cwd=str(app_dir),
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+              )
+              try:
+                  base_url = None
+                  token = None
+                  deadline = time.monotonic() + 30.0
+                  lines = []
+                  assert proc.stdout is not None
+                  while time.monotonic() < deadline:
+                      line = proc.stdout.readline()
+                      if not line:
+                          if proc.poll() is not None:
+                              break
+                          time.sleep(0.05)
+                          continue
+                      lines.append(line.strip())
+                      m_url = re.search(r"(http://127\.0\.0\.1:\d+)", line)
+                      if m_url and base_url is None:
+                          base_url = m_url.group(1)
+                      m_tok = re.search(r"Startup token \(X-Workbench-Token\):\s*(\S+)", line)
+                      if m_tok:
+                          token = m_tok.group(1)
+                      if base_url and token:
+                          break
+
+                  assert base_url and token, f"Failed to parse URL/token from headless output: {lines}"
+                  headers = {"X-Workbench-Token": token}
+                  with httpx.Client(trust_env=False, timeout=30.0, follow_redirects=False) as client:
+                      h = client.get(f"{base_url}/api/health")
+                      assert h.status_code == 200 and h.json().get("status") == "ok"
+                      assert h.json().get("frontend_ready") is True
+
+                      boot = client.get(f"{base_url}/auth/bootstrap?token={token}")
+                      assert boot.status_code == 303 and boot.headers.get("location") == "/"
+
+                      idx = client.get(f"{base_url}/")
+                      assert idx.status_code == 200
+                      assert token in idx.text
+
+                      imp = client.post(
+                          f"{base_url}/api/glossary/import-legacy",
+                          json={"source_lang": "en", "target_lang": "zh", "domain": "computer_science"},
+                          headers=headers,
+                      )
+                      assert imp.status_code == 200, imp.text
+                      assert imp.json()["report"]["unique_terms"] == 183
+
+                      doc = pymupdf.open()
+                      page = doc.new_page()
+                      page.insert_text((72, 72), "Neural networks learn representations.", fontsize=12)
+                      pdf_bytes = doc.tobytes()
+                      doc.close()
+
+                      up = client.post(
+                          f"{base_url}/api/jobs/upload",
+                          headers=headers,
+                          files={"file": ("ci_smoke.pdf", pdf_bytes, "application/pdf")},
+                          data={"provider": "mock", "target_lang": "zh", "enable_yolo": "false", "enable_ocr": "false"},
+                      )
+                      assert up.status_code in (200, 201, 202), up.text
+                      job_id = up.json().get("job_id") or up.json()["job"]["job_id"]
+                      job_status = None
+                      for _ in range(120):
+                          st = client.get(f"{base_url}/api/jobs/{job_id}", headers=headers).json()
+                          job_status = (st.get("job") or st)["status"]
+                          if job_status in ("completed", "failed", "cancelled"):
+                              break
+                          time.sleep(0.25)
+                      assert job_status == "completed", f"Expected completed PDF job, got {job_status}"
+              finally:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait(timeout=5)
+
+              assert (Path(tmp_data) / "workbench.db").is_file()
+              log_path = Path(tmp_data) / "logs" / "workbench.log"
+              assert log_path.is_file()
+              assert token not in log_path.read_text(encoding="utf-8", errors="replace")
+
+          after = {
+              str(p): (p.stat().st_size, p.stat().st_mtime_ns)
+              for p in app_dir.rglob("*")
+              if p.is_file()
+          }
+          assert before == after, "Frozen headless run modified files inside install directory!"
+          print("[OK] CI frozen headless smoke verification passed.")
+          '@ | Set-Content -LiteralPath $smokeScript -Encoding UTF8
+          try {
+            & ".\scripts\run_python.ps1" "$smokeScript"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $smokeScript -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Generate SHA256SUMS.txt
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: |
+          $setupName = "PaperTranslator-$env:APP_VERSION-Setup.exe"
+          $setupPath = Join-Path "dist" $setupName
+          if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
+            throw "Expected installer not found: $setupPath"
+          }
+          $hash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path "dist" "SHA256SUMS.txt"
+          "$hash  $setupName`n" | Set-Content -LiteralPath $sumsPath -NoNewline -Encoding ascii
+          Write-Host "[OK] Generated $sumsPath : $hash  $setupName"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaperTranslator-${{ steps.meta.outputs.app_version }}-Windows-Setup
+          path: |
+            dist/PaperTranslator-${{ steps.meta.outputs.app_version }}-Setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $setupPath = "dist\PaperTranslator-$env:APP_VERSION-Setup.exe"
+          $sumsPath = "dist\SHA256SUMS.txt"
+          $notes = @"
+          ## PaperTranslator v$env:APP_VERSION（Windows x64 桌面版）
+
+          ### 一键安装（推荐，零 Python / Node.js 依赖）
+          1. 下载下方 ``PaperTranslator-$env:APP_VERSION-Setup.exe`` 并双击安装（默认当前用户安装，无需管理员权限；支持中/英文向导）。
+          2. 从开始菜单或桌面快捷方式启动 **PaperTranslator**。
+          3. 在右上角「设置」中填写 LLM API Key 即可使用（用户数据独立保存在 ``%LOCALAPPDATA%\PaperTranslator``，升级或卸载时自动保留）。
+
+          ### v2.0.0 核心升级亮点
+          - **Track A · arXiv / LaTeX 源码级编译**：支持 arXiv ID / 链接与本地 LaTeX 工程，自动获取/编译原版 PDF，新增**自适应表格防溢出（``\ptFitBox``）**、**温和中文行距补偿**与**内容锚点双向对齐引擎**（双栏校对支持「内容同步 / 页码同步 / 自由翻页」，双语拼版支持左右并排 / 前后交替 / 上下对照 / LaTeX 段下双语）。
+          - **Track B · 深度 PDF 排印**：多信号版面与三线表解析 + HarfBuzz 多语种静态字体回退（中/日/韩/英/俄零缺字）+ 两遍法保留目录与跨页链接 + 流式双语 PDF / HTML + 可选 VLM 增强。
+          - **Track C · 多格式统一接入**：支持 DOCX / PPTX / EPUB / Markdown / HTML / SRT。
+          - **全新交互式桌面科研工作台**：双栏同步校对 + 流式双语就地精修与单页亚秒级局部回写 PDF + 独立全页「导出成品」实时预览（译文版 / 双语拼版 PDF / 流式双语 PDF 分类手动导出）+ DeepSeek ``deepseek-flash`` 北京时间动态峰谷定价与双击解锁保护。
+
+          > **可选依赖提示**：仅 **Track A（arXiv / LaTeX 源码编译）** 需要本机安装 TeX Live 2026；Track B（PDF）与 Track C（DOCX / PPTX / EPUB / Markdown / HTML / SRT）开箱即用。
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          $ErrorActionPreference = "Continue"
+          gh release view "$env:TAG_NAME" *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            gh release upload "$env:TAG_NAME" "$setupPath" "$sumsPath" --clobber
+          } else {
+            gh release create "$env:TAG_NAME" "$setupPath" "$sumsPath" `
+              --title "PaperTranslator v$env:APP_VERSION" `
+              --notes-file "$notesFile"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

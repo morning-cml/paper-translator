@@ -20,6 +20,7 @@ from app.tracks.latex import (
     SyncTexIndex,
     TrackALatexPipeline,
     compile_latex_with_self_healing,
+    compile_original_latex_project,
     discover_texlive_toolchain,
     filter_windows_console_banners,
     load_latex_project,
@@ -793,3 +794,227 @@ We follow prior work~\cite{vaswani2017}.
     assert "我们沿用先前工作" in txt
     assert "Vaswani" in txt
     assert "[1]" in txt
+
+
+@_REQUIRES_TEXLIVE
+async def test_compile_original_latex_project_and_graceful_failure(tmp_path: Path) -> None:
+    """compile_original_latex_project builds unmodified TeX safely & fails gracefully on errors."""
+    proj_dir = _create_compilable_multifile_project(tmp_path)
+    orig_main_before = (proj_dir / "main.tex").read_text(encoding="utf-8")
+    project = load_latex_project(proj_dir)
+
+    out_orig = tmp_path / "out" / "mini_original.pdf"
+    res = await compile_original_latex_project(project, out_orig)
+    assert res.success is True, res.log_excerpt
+    assert res.mode == "original"
+    assert res.page_count >= 1
+    assert out_orig.is_file()
+    # Original project files must remain 100% untouched
+    assert (proj_dir / "main.tex").read_text(encoding="utf-8") == orig_main_before
+    with pymupdf.open(str(out_orig)) as d:
+        orig_txt = " ".join(" ".join(pg.get_text() for pg in d).split())
+        assert "Structured Evaluation of Neural Translation Models" in orig_txt
+        assert "structured decoding" in orig_txt
+
+    # Broken original project fails gracefully (returns success=False + non-empty error_summary)
+    # AND must NOT return a stale pre-existing main.pdf nor waste 6 attempts on missing .cls!
+    broken_dir = tmp_path / "broken_orig"
+    broken_dir.mkdir()
+    (broken_dir / "main.tex").write_text(
+        r"\documentclass{nonexistent_class_xyz_999}\begin{document}Broken\end{document}" + "\n",
+        encoding="utf-8",
+    )
+    stale_doc = pymupdf.open()
+    stale_pg = stale_doc.new_page()
+    stale_pg.insert_text((72, 72), "STALE_PREEXISTING_MAIN_PDF")
+    stale_doc.save(str(broken_dir / "main.pdf"))
+    stale_doc.close()
+
+    broken_proj = load_latex_project(broken_dir)
+    broken_out = tmp_path / "out" / "broken_original.pdf"
+    res_bad = await compile_original_latex_project(broken_proj, broken_out)
+    assert res_bad.success is False
+    assert res_bad.pdf_path is None
+    assert not broken_out.exists()
+    assert bool(res_bad.error_summary)
+    assert res_bad.compile_attempts == 1
+
+
+@_REQUIRES_TEXLIVE
+async def test_original_engine_selection_acmart_pdfoutput_and_archive_with_bbl(
+    tmp_path: Path,
+) -> None:
+    """_select_original_engines picks pdflatex first for acmart+\\pdfoutput=1; archive+bbl works."""
+    import tarfile
+
+    from app.tracks.latex.compiler import _select_original_engines, discover_texlive_toolchain
+
+    # 1. acmart + \pdfoutput=1 MUST choose pdflatex first (not xelatex via synthetic has_fontspec)
+    ac_dir = tmp_path / "acmart_probe"
+    ac_dir.mkdir()
+    (ac_dir / "main.tex").write_text(
+        "\\pdfoutput=1\n\\documentclass[sigconf]{acmart}\n\\begin{document}Test\\end{document}\n",
+        encoding="utf-8",
+    )
+    ac_proj = load_latex_project(ac_dir)
+    tc = discover_texlive_toolchain()
+    assert _select_original_engines(ac_proj, tc)[0] == "pdflatex"
+
+    # 2. Local .tar.gz bundle with \pdfoutput=1 + .bbl + figure PDF compiles cleanly via pdflatex
+    bundle_src = tmp_path / "bundle_src"
+    bundle_src.mkdir()
+    (bundle_src / "figs").mkdir()
+    fig_doc = pymupdf.open()
+    fig_pg = fig_doc.new_page(width=180, height=90)
+    fig_pg.draw_rect(pymupdf.Rect(10, 10, 170, 80), color=(0.1, 0.2, 0.8), width=2)
+    fig_doc.save(str(bundle_src / "figs" / "arch.pdf"))
+    fig_doc.close()
+    (bundle_src / "paper.bbl").write_text(
+        "\\begin{thebibliography}{1}\n"
+        "\\bibitem{vaswani2017} A. Vaswani et al. Attention Is All You Need. NeurIPS 2017.\n"
+        "\\end{thebibliography}\n",
+        encoding="utf-8",
+    )
+    (bundle_src / "paper.tex").write_text(
+        "\\pdfoutput=1\n"
+        "\\documentclass{article}\n"
+        "\\usepackage{graphicx}\n"
+        "\\usepackage{hyperref}\n"
+        "\\begin{document}\n"
+        "\\section{Overview}\\label{sec:ov}\n"
+        "We cite~\\cite{vaswani2017} and show Figure~\\ref{fig:a}.\n"
+        "\\begin{figure}[h]\\centering\\includegraphics[width=0.5\\linewidth]{figs/arch.pdf}\n"
+        "\\caption{Architecture diagram.}\\label{fig:a}\\end{figure}\n"
+        "\\input{paper.bbl}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    archive_path = tmp_path / "bundle.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for p in sorted(bundle_src.rglob("*")):
+            if p.is_file():
+                tf.add(p, arcname=p.relative_to(bundle_src).as_posix())
+
+    loaded = load_latex_project(archive_path, work_dir=tmp_path / "unpacked_bundle")
+    out_orig = tmp_path / "bundle_original.pdf"
+    res = await compile_original_latex_project(loaded, out_orig)
+    assert res.success is True, res.log_excerpt
+    assert res.engine_used == "pdflatex"
+    assert res.page_count >= 1
+    with pymupdf.open(str(out_orig)) as d:
+        txt = "\n".join(pg.get_text() for pg in d)
+        assert "Vaswani" in txt
+        assert "Architecture diagram" in txt
+
+
+@_REQUIRES_TEXLIVE
+async def test_twocolumn_overwide_table_fitbox_and_vspace_px_single_attempt(
+    tmp_path: Path,
+) -> None:
+    """Two-column single-column tabular expanding in translation NEVER collides with col 2,
+    and \\vspace{-2px} immediately picks LuaLaTeX on attempt 1 with zero wasted XeLaTeX retries.
+    """
+    proj_dir = tmp_path / "twocol_table_overflow"
+    proj_dir.mkdir()
+    (proj_dir / "main.tex").write_text(
+        r"""\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\title{Two-Column Table Overflow Guard Test}
+\begin{document}
+\maketitle
+\begin{table}[t]
+\centering
+\caption{Panoramic reconstruction evaluation.}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Method & AUC & AbsRel & Accuracy & Completeness & NormalConsistency \\
+\midrule
+Baseline & 78.3 & 0.125 & 0.364 & 0.483 & 0.865 \\
+Ours & 93.4 & 0.101 & 0.167 & 0.208 & 0.907 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\section{Introduction}
+We evaluate scene reconstruction with compact panoramic memory representations across indoor scenes.
+\vspace{-2px}
+\newpage
+\section{Conclusion}
+RightColumnSentinelOne demonstrates that right-column prose stays strictly
+separated from left-column tables without any horizontal collision or overlap.
+
+RightColumnSentinelTwo confirms that acknowledgments and final sections
+remain crisp and legible across both translated and inline bilingual PDF builds.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    parsed = parse_latex_project(load_latex_project(proj_dir), source_lang="en", target_lang="zh")
+    for blk in parsed.doc.iter_all_blocks():
+        if not blk.translatable:
+            continue
+        plain = blk.plain_text().strip()
+        if plain == "Accuracy":
+            blk.apply_tagged_translation("点云几何准确率指标")
+        elif plain == "Completeness":
+            blk.apply_tagged_translation("三维场景重建完整度指标")
+        elif plain == "NormalConsistency":
+            blk.apply_tagged_translation("表面法向一致性评价指标")
+        elif plain == "Method":
+            blk.apply_tagged_translation("对比方法名称")
+        elif plain == "Baseline":
+            blk.apply_tagged_translation("基线重建方法")
+        elif plain == "Ours":
+            blk.apply_tagged_translation("本文全景记忆方法")
+        elif "RightColumnSentinelOne" in plain:
+            blk.apply_tagged_translation(
+                "右栏标记一表明右侧结论正文与左侧超宽表格之间保持清晰栏间距且无任何文字重叠。"
+            )
+        elif "RightColumnSentinelTwo" in plain:
+            blk.apply_tagged_translation(
+                "右栏标记二确认致谢与最终章节在纯译文和段下双语模式下都清晰可读。"
+            )
+        else:
+            blk.apply_tagged_translation(f"中文译文：{plain[:24]}")
+
+    for mode in ("translated", "bilingual"):
+        out_pdf = tmp_path / f"twocol_{mode}.pdf"
+        res = await compile_latex_with_self_healing(
+            parsed,
+            out_pdf,
+            mode=mode,
+            source_lang="en",
+            target_lang="zh",
+        )
+        assert res.success is True and not res.forced_pass, res.log_excerpt
+        assert res.engine_used == "lualatex"
+        assert res.engines_tried == ["lualatex"]
+        assert res.compile_attempts == 1
+
+        with pymupdf.open(str(out_pdf)) as doc:
+            for pg in doc:
+                mid_x = pg.rect.width * 0.5
+                lines = []
+                for blk in pg.get_text("dict").get("blocks", []):
+                    if blk.get("type") != 0:
+                        continue
+                    for ln in blk.get("lines", []):
+                        txt = "".join(s.get("text", "") for s in ln.get("spans", [])).strip()
+                        if txt:
+                            lines.append((pymupdf.Rect(ln["bbox"]), txt))
+                # No left-column table line may overlap any right-column prose line!
+                left_lines = [
+                    (r, t)
+                    for r, t in lines
+                    if r.x0 < mid_x - 10.0 and r.width < pg.rect.width * 0.52
+                ]
+                right_lines = [(r, t) for r, t in lines if r.x0 > mid_x - 5.0]
+                for r1, t1 in left_lines:
+                    for r2, t2 in right_lines:
+                        inter = r1 & r2
+                        assert inter.is_empty or inter.width <= 1.0 or inter.height <= 1.0, (
+                            f"Column collision in {mode}: {t1!r} {r1} overlaps {t2!r} {r2}"
+                        )

@@ -7,14 +7,21 @@ import os
 import shutil
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.config import write_text_atomic
 from app.db.database import utc_now_iso
 from app.ir.enums import TrackType
+from app.runtime_paths import user_data_dir
 from app.tracks.pdf.renderer import atomic_write_bytes
+
+JobBilingualLayout = Literal["side_by_side", "interleaved", "top_bottom", "latex_inline"]
+PDF_BILINGUAL_LAYOUTS: frozenset[str] = frozenset({"side_by_side", "interleaved", "top_bottom"})
+LATEX_BILINGUAL_LAYOUTS: frozenset[str] = frozenset(
+    {"side_by_side", "interleaved", "top_bottom", "latex_inline"}
+)
 
 
 class JobArtifactManifest(BaseModel):
@@ -24,6 +31,7 @@ class JobArtifactManifest(BaseModel):
     doc_id: str = ""
     track: TrackType
     title: str = ""
+    title_is_user_defined: bool = False
     source_name: str = ""
     source_path: str = ""
     arxiv_ref: str | None = None
@@ -40,6 +48,7 @@ class JobArtifactManifest(BaseModel):
     ir_json_path: str | None = None
     synctex_json_path: str | None = None
     bilingual_synctex_json_path: str | None = None
+    alignment_json_path: str | None = None
 
     bilingual_layout: str = "side_by_side"
     output_mode: str = "dual_pdf"
@@ -64,8 +73,9 @@ class JobArtifactManifest(BaseModel):
 class WorkbenchWorkspace:
     """Manages isolated `data/uploads`, `data/outputs`, and `data/exports` directories."""
 
-    def __init__(self, data_dir: str | Path = "data") -> None:
-        self.data_dir = Path(data_dir).resolve()
+    def __init__(self, data_dir: str | Path | None = None) -> None:
+        resolved = user_data_dir() if data_dir is None else Path(data_dir)
+        self.data_dir = resolved.resolve()
         self.uploads_dir = self.data_dir / "uploads"
         self.outputs_dir = self.data_dir / "outputs"
         self.exports_dir = self.data_dir / "exports"

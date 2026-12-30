@@ -21,40 +21,36 @@
 
 ---
 
-## 快速安装与启动（Windows，3 步上手）
+## 快速安装与启动（Windows）
 
-`scripts\setup.ps1` 支持任意 Windows 10/11 电脑：自动探测本机 **Conda**（创建独立 `paper-workbench` 环境）或 **Python 3.11+**（创建项目内 `.venv`），严格拒绝 MSYS2 Python、绝不污染 Conda `base` / 系统 Python 或全局 npm。
+### 方式 A：单文件安装包（推荐，**零环境依赖，双击即用**）
 
-### 方式 A：下载 Release 压缩包（推荐，**无需安装 Node.js**）
+从 GitHub [Releases](https://github.com/morning-cml/paper-translator/releases) 下载 `PaperTranslator-2.0.0-Setup.exe`：
 
-Release 压缩包已内置预构建好的 `frontend/dist/`，零前端工具链即可运行：
+1. **双击安装**：无需安装 Python、Conda 或 Node.js；默认当前用户安装（无需管理员权限，亦可在向导中切换为所有用户安装），支持中/英文向导，自动创建开始菜单（桌面版 + 浏览器模式）与可选桌面快捷方式。
+2. **启动工作台**：点击开始菜单或桌面图标启动 **PaperTranslator**，在右上角「设置」中填写 LLM API Key 即可开始翻译。
+3. **数据隔离与升级安全**：所有用户数据（SQLite 数据库、术语库、翻译记忆库、译文成品与滚动日志 `logs/workbench.log`）默认保存在 `%LOCALAPPDATA%\PaperTranslator`，即使安装到只读 `Program Files` 也可正常运行，卸载或升级时自动保留用户数据。
+   - **便携模式**：在 `PaperTranslator.exe` 同级目录放置空文件 `portable.flag`，数据将自动改写到 `<程序目录>\data`；也可通过环境变量 `PAPER_TRANSLATOR_DATA_DIR` 指定自定义数据目录。
 
-```powershell
-# 1. 解压 Release 压缩包到任意本地目录（例如 D:\PaperTranslator-v2），并在该目录打开 PowerShell
+### 方式 B：从源码运行或本地打包 EXE
 
-# 2. 一键创建隔离环境并安装后端依赖（已有 Conda 用 Conda，无 Conda 自动建 .venv）
-.\scripts\setup.ps1
-# 提示：若系统拦截脚本执行，请改用：
-#   powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
-# 若希望跳过 Conda、强制使用项目内 .venv：
-#   .\scripts\setup.ps1 -UseVenv
-
-# 3. 启动交互式桌面工作台
-.\scripts\run_workbench.ps1
-```
-
-### 方式 B：从源码克隆运行
+适合开发者或希望自定义环境的用户（`scripts\setup.ps1` 自动创建隔离 `.venv` 或 Conda `paper-workbench` 环境，严格拒绝 MSYS2 / Conda `base` / 系统 Python 及全局 npm）：
 
 ```powershell
 # 1. 克隆仓库并进入目录
 git clone https://github.com/morning-cml/paper-translator.git
 cd paper-translator
 
-# 2. 一键安装后端依赖并自动构建前端（需本机已有 Node.js 18+；开发者可加 -Dev 安装 pytest/ruff）
+# 2. 一键安装隔离后端依赖并构建前端（开发者可加 -Dev 安装 pytest/ruff）
 .\scripts\setup.ps1
 
 # 3. 启动桌面工作台
 .\scripts\run_workbench.ps1
+
+# （可选）本地构建独立 EXE（dist\pyinstaller\PaperTranslator\PaperTranslator.exe）
+# 若本机已安装 Inno Setup 6，将同步生成单文件安装包 dist\PaperTranslator-2.0.0-Setup.exe
+.\scripts\run_python.ps1 -m pip install -e ".\backend[build]"
+.\scripts\build_exe.ps1
 ```
 
 其他常用启动与检查参数：
@@ -73,12 +69,13 @@ cd paper-translator
 
 | 组件 | 是否必需 | 说明 |
 |---|---|---|
-| **Python 3.11+** 或 **Miniconda / Anaconda** | **必需** | `setup.ps1` 自动建立隔离 `.venv` 或 Conda `paper-workbench` 环境（自动避开 MSYS2 与 Microsoft Store 占位桩） |
-| **Node.js 18+**（推荐 22 LTS） | **仅源码构建时需要** | Release 压缩包已自带预构建 `frontend/dist/`，终端用户无需安装 Node.js |
+| **Windows 10/11 (x64)** | **必需** | 使用 Release 单文件安装包 `PaperTranslator-2.0.0-Setup.exe` 时**无需**额外安装 Python 或 Node.js |
+| **Python 3.11+** 或 **Miniconda / Anaconda** | **仅源码运行时需要** | `setup.ps1` 自动建立隔离 `.venv` 或 Conda `paper-workbench` 环境（自动避开 MSYS2 与 Microsoft Store 占位桩） |
+| **Node.js 18+**（推荐 22 LTS） | **仅源码构建前端时需要** | 安装包与 Release 压缩包均已内置预构建 `frontend/dist/` |
 | **TeX Live 2026**（`xelatex` / `lualatex` / `latexmk` / `synctex`） | **可选** | 仅 **Track A（arXiv / LaTeX 源码编译）** 需要；不安装 TeX Live 时，**Track B（PDF）** 与 **Track C（DOCX/PPTX/EPUB/MD/HTML/SRT）** 全部功能正常工作 |
-| **Microsoft Edge WebView2 运行时** | **可选** | Windows 10/11 通常已自带；若缺失，可直接使用 `.\scripts\run_workbench.ps1 --browser` |
-| **DocLayout-YOLO ONNX 模型**（`data/models/doclayout_yolo_docstructbench_imgsz1024.onnx`） | **可选** | 放入后增强复杂学术版面检测；未放置时自动无损回退至内置多信号几何版面分析器 |
-| **静态思源字体**（`data/fonts/`） | **可选** | 未放置时自动使用 Windows 内置静态字体（宋体/黑体/楷体/Yu Gothic/Malgun Gothic/Times/Consolas），中/日/韩/英/俄/数学符号零缺字 |
+| **Microsoft Edge WebView2 运行时** | **可选** | Windows 10/11 通常已自带；若缺失，可从开始菜单启动「浏览器模式」或传参 `--browser` |
+| **DocLayout-YOLO ONNX 模型**（`<数据目录>/models/doclayout_yolo_docstructbench_imgsz1024.onnx`） | **可选** | 放入后增强复杂学术版面检测；未放置时自动无损回退至内置多信号几何版面分析器 |
+| **静态思源字体**（`<数据目录>/fonts/`） | **可选** | 未放置时自动使用 Windows 内置静态字体（宋体/黑体/楷体/Yu Gothic/Malgun Gothic/Times/Consolas），中/日/韩/英/俄/数学符号零缺字 |
 | **VLM 视觉大模型 API** | **可选（默认关闭）** | 仅用于极复杂表格、扫描公式与图内文字高清裁图增强，失败自动无损回退 |
 
 ---
@@ -118,7 +115,8 @@ cd paper-translator
 | `.\scripts\run_pytest.ps1` | 在隔离环境中运行全量自动化单元测试、集成测试与安全测试（需 `-Dev` 依赖） |
 | `.\scripts\run_ruff.ps1` | 对 `backend`、`desktop`、`eval`、`scripts` 执行 Ruff 代码规范检查 |
 | `.\scripts\run_python.ps1` | 显式使用隔离 `.venv` 或 Conda `paper-workbench` 解释器运行任意 Python 脚本 |
-| `.\scripts\package_local.ps1` | 生成含预构建 `frontend/dist` 与 `RELEASE_QUICKSTART.txt` 的清洁分发包到 `dist/`（支持 `-Zip` / `-BuildFrontend`） |
+| `.\scripts\build_exe.ps1` | 构建 PyInstaller `--onedir` 独立 EXE（`dist\pyinstaller\PaperTranslator\PaperTranslator.exe`）、运行冻结自检，并在本机有 Inno Setup 6 时编译 `Setup.exe` |
+| `.\scripts\package_local.ps1` | 生成含预构建 `frontend/dist` 与 `RELEASE_QUICKSTART.txt` 的清洁源码分发包到 `dist/`（支持 `-Zip` / `-BuildFrontend`） |
 | `.\scripts\run_python.ps1 eval\stress_100p.py` | 运行 100+ 页大文档性能、内存与句柄压测 |
 | `.\scripts\run_python.ps1 scripts\probe_env.py --strict` | 检测 M0–M5 各里程碑环境就绪状态 |
 
@@ -132,7 +130,7 @@ cd paper-translator
 - **主翻译模型**：`PAPER_TRANSLATOR_PROVIDER`、`PAPER_TRANSLATOR_API_KEY`（或各厂商专用变量 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`MOONSHOT_API_KEY`、`DASHSCOPE_API_KEY`）、`PAPER_TRANSLATOR_BASE_URL`、`PAPER_TRANSLATOR_MODEL`
 - **可选 VLM 视觉模型（默认关闭）**：`PAPER_TRANSLATOR_VLM_PROVIDER`、`PAPER_TRANSLATOR_VLM_API_KEY`、`PAPER_TRANSLATOR_VLM_BASE_URL`、`PAPER_TRANSLATOR_VLM_MODEL`
   - 跨厂商或跨主机切换时自动隔离凭证，绝不将主厂商的 `api_key` 泄露给其他厂商端点。
-- **可选工具路径覆盖**：`PAPER_WORKBENCH_PYTHON`、`PAPER_WORKBENCH_NODE_DIR`、`PAPER_TRANSLATOR_TEXLIVE_BIN`、`PAPER_TRANSLATOR_YOLO_MODEL`、`PAPER_TRANSLATOR_FONT_DIR`
+- **可选工具路径覆盖**：`PAPER_TRANSLATOR_DATA_DIR`、`PAPER_WORKBENCH_PYTHON`、`PAPER_WORKBENCH_NODE_DIR`、`PAPER_TRANSLATOR_TEXLIVE_BIN`、`PAPER_TRANSLATOR_YOLO_MODEL`、`PAPER_TRANSLATOR_FONT_DIR`
 
 ---
 

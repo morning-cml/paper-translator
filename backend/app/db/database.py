@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
+from app.runtime_paths import default_db_path
+
 DB_SCHEMA_VERSION = "1"
 _T = TypeVar("_T")
 _WAL_INIT_MAX_RETRIES = 8
@@ -221,9 +223,10 @@ CREATE INDEX IF NOT EXISTS idx_ledger_stage_model
 class WorkbenchDB:
     """Thread-safe SQLite WAL + FTS5 database handle with atomic transactions."""
 
-    def __init__(self, db_path: str | Path = "data/workbench.db") -> None:
-        self.is_memory = str(db_path) == ":memory:"
-        self.path = Path(db_path) if not self.is_memory else Path(":memory:")
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        resolved_arg: str | Path = default_db_path() if db_path is None else db_path
+        self.is_memory = str(resolved_arg) == ":memory:"
+        self.path = Path(resolved_arg) if not self.is_memory else Path(":memory:")
         if not self.is_memory:
             self.path.parent.mkdir(parents=True, exist_ok=True)
 

@@ -19,32 +19,41 @@ import json
 import os
 import uuid
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .languages import normalize_lang_code
+from .runtime_paths import (
+    builtin_cs_glossary_csv,
+    bundle_root,
+    default_config_path,
+    default_db_path,
+    is_frozen,
+)
 
 if TYPE_CHECKING:
     from .db.database import WorkbenchDB
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG_PATH = Path("data/config.json")
-DEFAULT_DB_PATH = Path("data/workbench.db")
-BUILTIN_CS_GLOSSARY_CSV = Path(__file__).resolve().parent / "db" / "seed_cs_terms.csv"
+DEFAULT_CONFIG_PATH = default_config_path()
+DEFAULT_DB_PATH = default_db_path()
+BUILTIN_CS_GLOSSARY_CSV = builtin_cs_glossary_csv()
 
 
 def discover_legacy_repo_root() -> Path | None:
     """Locate optional read-only legacy v1 repo via env var or sibling `Translation` folder.
 
-    Returns ``None`` when not present (normal for standalone/external installations).
+    Returns ``None`` when not present (normal for standalone/frozen installations).
     """
     env_override = (os.environ.get("PAPER_TRANSLATOR_LEGACY_REPO") or "").strip()
     if env_override:
         cand = Path(env_override)
         return cand if cand.is_dir() else None
-    sibling = _REPO_ROOT.parent / "Translation"
+    if is_frozen():
+        return None
+    sibling = bundle_root().parent / "Translation"
     if sibling.is_dir():
         return sibling
     return None
@@ -57,15 +66,92 @@ def resolve_default_glossary_csv() -> Path:
         legacy_csv = legacy_root / "app" / "glossary" / "cs_terms.csv"
         if legacy_csv.is_file():
             return legacy_csv
-    return BUILTIN_CS_GLOSSARY_CSV
+    return builtin_cs_glossary_csv()
 
 
 DEFAULT_LEGACY_GLOSSARY_CSV = resolve_default_glossary_csv()
 
-PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
+DEEPSEEK_LOCKED_MODEL = "deepseek-flash"
+DEEPSEEK_CONCURRENCY_LIMIT = 2500
+_BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+class DeepSeekPricingSnapshot(BaseModel):
+    """Dynamic Beijing-time (UTC+8) pricing snapshot for `deepseek-flash` (CNY / 1M tokens)."""
+
+    period: Literal["off_peak", "peak"]
+    period_label: str
+    input_price: float
+    output_price: float
+    cached_input_price: float
+    currency: str = "CNY"
+    beijing_time: str
+    schedule_note: str
+    concurrency_limit: int = DEEPSEEK_CONCURRENCY_LIMIT
+
+
+def resolve_deepseek_flash_pricing(now: datetime | None = None) -> DeepSeekPricingSnapshot:
+    """Resolve current `deepseek-flash` peak/off-peak CNY pricing via Beijing time (UTC+8).
+
+    Official DeepSeek schedule (Beijing time):
+    - Peak hours (高峰时段): Mon-Fri 09:00-12:00 and 14:00-18:00
+      -> input (cache miss) 2 CNY, input (cache hit) 0.04 CNY, output 8 CNY / 1M tokens
+    - Off-peak hours (空闲时段): all other weekday hours & weekends all day
+      -> input (cache miss) 1 CNY, input (cache hit) 0.02 CNY, output 4 CNY / 1M tokens
+
+    Falls back to off-peak pricing if clock conversion fails.
+    """
+    try:
+        if now is None:
+            bj_now = datetime.now(_BEIJING_TZ)
+        elif now.tzinfo is None:
+            bj_now = now.replace(tzinfo=_BEIJING_TZ)
+        else:
+            bj_now = now.astimezone(_BEIJING_TZ)
+
+        is_weekday = bj_now.weekday() < 5
+        minute_of_day = bj_now.hour * 60 + bj_now.minute
+        in_morning_peak = (9 * 60) <= minute_of_day < (12 * 60)
+        in_afternoon_peak = (14 * 60) <= minute_of_day < (18 * 60)
+        is_peak = is_weekday and (in_morning_peak or in_afternoon_peak)
+        bj_str = bj_now.strftime("%Y-%m-%d %H:%M UTC+8")
+    except Exception:
+        is_peak = False
+        bj_str = "unavailable (fallback: off-peak)"
+
+    if is_peak:
+        return DeepSeekPricingSnapshot(
+            period="peak",
+            period_label="高峰时段",
+            input_price=2.0,
+            output_price=8.0,
+            cached_input_price=0.04,
+            currency="CNY",
+            beijing_time=bj_str,
+            schedule_note="工作日 09:00-12:00 / 14:00-18:00 (北京时间)",
+            concurrency_limit=DEEPSEEK_CONCURRENCY_LIMIT,
+        )
+    return DeepSeekPricingSnapshot(
+        period="off_peak",
+        period_label="空闲时段",
+        input_price=1.0,
+        output_price=4.0,
+        cached_input_price=0.02,
+        currency="CNY",
+        beijing_time=bj_str,
+        schedule_note="非高峰时段及周末全天 (北京时间)",
+        concurrency_limit=DEEPSEEK_CONCURRENCY_LIMIT,
+    )
+
+
+PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "base_url": "https://api.deepseek.com",
-        "model": "deepseek-chat",
+        "model": DEEPSEEK_LOCKED_MODEL,
+        "models": [DEEPSEEK_LOCKED_MODEL],
+        "locked_model": True,
+        "allow_custom_model": False,
+        "currency": "CNY",
         "api_key_env": "DEEPSEEK_API_KEY",
         "base_url_env": "DEEPSEEK_BASE_URL",
         "model_env": "DEEPSEEK_MODEL",
@@ -73,6 +159,10 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "openai": {
         "base_url": "https://api.openai.com/v1",
         "model": "gpt-4o-mini",
+        "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "o3-mini"],
+        "locked_model": False,
+        "allow_custom_model": True,
+        "currency": "USD",
         "api_key_env": "OPENAI_API_KEY",
         "base_url_env": "OPENAI_BASE_URL",
         "model_env": "OPENAI_MODEL",
@@ -80,6 +170,15 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "kimi": {
         "base_url": "https://api.moonshot.cn/v1",
         "model": "moonshot-v1-8k",
+        "models": [
+            "moonshot-v1-8k",
+            "moonshot-v1-32k",
+            "moonshot-v1-128k",
+            "kimi-k2-0711-preview",
+        ],
+        "locked_model": False,
+        "allow_custom_model": True,
+        "currency": "CNY",
         "api_key_env": "MOONSHOT_API_KEY",
         "base_url_env": "MOONSHOT_BASE_URL",
         "model_env": "MOONSHOT_MODEL",
@@ -87,6 +186,16 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "qwen": {
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "model": "qwen-plus",
+        "models": [
+            "qwen-plus",
+            "qwen-turbo",
+            "qwen-max",
+            "qwen-long",
+            "qwen2.5-72b-instruct",
+        ],
+        "locked_model": False,
+        "allow_custom_model": True,
+        "currency": "CNY",
         "api_key_env": "DASHSCOPE_API_KEY",
         "base_url_env": "DASHSCOPE_BASE_URL",
         "model_env": "DASHSCOPE_MODEL",
@@ -94,6 +203,16 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "ollama": {
         "base_url": "http://127.0.0.1:11434/v1",
         "model": "qwen2.5:14b",
+        "models": [
+            "qwen2.5:14b",
+            "qwen2.5:7b",
+            "qwen2.5:32b",
+            "llama3.1:8b",
+            "deepseek-r1:14b",
+        ],
+        "locked_model": False,
+        "allow_custom_model": True,
+        "currency": "USD",
         "api_key_env": "OLLAMA_API_KEY",
         "base_url_env": "OLLAMA_BASE_URL",
         "model_env": "OLLAMA_MODEL",
@@ -101,6 +220,16 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "custom": {
         "base_url": "https://api.openai.com/v1",
         "model": "gpt-4o-mini",
+        "models": [
+            "gpt-4o-mini",
+            "gpt-4o",
+            "claude-3-7-sonnet",
+            "gemini-2.5-pro",
+            "qwen-plus",
+        ],
+        "locked_model": False,
+        "allow_custom_model": True,
+        "currency": "USD",
         "api_key_env": "OPENAI_API_KEY",
         "base_url_env": "OPENAI_BASE_URL",
         "model_env": "OPENAI_MODEL",
@@ -114,6 +243,11 @@ _PROVIDER_BOUND_FIELDS: frozenset[str] = frozenset(
         "api_key",
         "base_url",
         "model",
+        "price_per_million_input",
+        "price_per_million_output",
+        "price_per_million_cached_input",
+        "price_currency",
+        "price_manual_override",
     }
 )
 
@@ -171,7 +305,7 @@ class AppConfig(BaseModel):
     provider: str = "deepseek"
     api_key: str = ""
     base_url: str = "https://api.deepseek.com"
-    model: str = "deepseek-chat"
+    model: str = DEEPSEEK_LOCKED_MODEL
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     thinking: bool = False
     style: str = "academic"
@@ -211,7 +345,7 @@ class AppConfig(BaseModel):
     refresh_tm_cache: bool = False
     tm_fuzzy_hint_threshold: float = Field(default=0.78, ge=0.0, le=1.0)
 
-    db_path: str = str(DEFAULT_DB_PATH)
+    db_path: str = Field(default_factory=lambda: str(default_db_path()))
     legacy_glossary_csv: str = Field(
         default_factory=lambda: str(resolve_default_glossary_csv())
     )
@@ -222,7 +356,96 @@ class AppConfig(BaseModel):
 
     price_per_million_input: float = Field(default=0.0, ge=0.0)
     price_per_million_output: float = Field(default=0.0, ge=0.0)
-    price_currency: str = "USD"
+    price_per_million_cached_input: float | None = Field(default=None, ge=0.0)
+    price_currency: str = "CNY"
+    price_manual_override: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_provider_and_pricing_policies(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        values = dict(data)
+        raw_prov = values.get("provider")
+        provider = (
+            str(raw_prov).strip().lower()
+            if isinstance(raw_prov, str) and raw_prov.strip()
+            else "deepseek"
+        )
+        values["provider"] = provider
+
+        # Lock DeepSeek strictly to `deepseek-flash` (auto-migrating legacy `deepseek-chat`, etc.)
+        if provider == "deepseek":
+            values["model"] = DEEPSEEK_LOCKED_MODEL
+
+        has_explicit_flag = (
+            "price_manual_override" in values and values["price_manual_override"] is not None
+        )
+        raw_in = values.get("price_per_million_input")
+        raw_out = values.get("price_per_million_output")
+        try:
+            num_in = float(raw_in) if raw_in is not None else 0.0
+        except (TypeError, ValueError):
+            num_in = 0.0
+        try:
+            num_out = float(raw_out) if raw_out is not None else 0.0
+        except (TypeError, ValueError):
+            num_out = 0.0
+
+        if has_explicit_flag:
+            manual = bool(values["price_manual_override"])
+        else:
+            manual = (num_in > 0.0) or (num_out > 0.0)
+        values["price_manual_override"] = manual
+
+        if provider == "deepseek":
+            if not manual:
+                snap = resolve_deepseek_flash_pricing()
+                values["price_per_million_input"] = snap.input_price
+                values["price_per_million_output"] = snap.output_price
+                values["price_per_million_cached_input"] = snap.cached_input_price
+                values["price_currency"] = snap.currency
+            else:
+                cur = str(values.get("price_currency") or "").strip().upper()
+                values["price_currency"] = cur or "CNY"
+        else:
+            cur = str(values.get("price_currency") or "").strip().upper()
+            if not cur:
+                spec = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["custom"])
+                values["price_currency"] = str(spec.get("currency") or "USD")
+            else:
+                values["price_currency"] = cur
+
+        return values
+
+    def resolve_effective_pricing(self, now: datetime | None = None) -> dict[str, Any]:
+        """Return active pricing parameters, dynamically evaluating DeepSeek Beijing-time rates."""
+        if self.provider == "deepseek" and not self.price_manual_override:
+            snap = resolve_deepseek_flash_pricing(now)
+            return {
+                "price_per_million_input": snap.input_price,
+                "price_per_million_output": snap.output_price,
+                "price_per_million_cached_input": snap.cached_input_price,
+                "price_currency": snap.currency,
+                "price_manual_override": False,
+                "pricing_auto": True,
+                "pricing_period": snap.period,
+                "pricing_period_label": snap.period_label,
+                "pricing_beijing_time": snap.beijing_time,
+                "pricing_schedule_note": snap.schedule_note,
+            }
+        return {
+            "price_per_million_input": float(self.price_per_million_input),
+            "price_per_million_output": float(self.price_per_million_output),
+            "price_per_million_cached_input": self.price_per_million_cached_input,
+            "price_currency": self.price_currency,
+            "price_manual_override": bool(self.price_manual_override),
+            "pricing_auto": False,
+            "pricing_period": None,
+            "pricing_period_label": "",
+            "pricing_beijing_time": "",
+            "pricing_schedule_note": "",
+        }
 
     @field_validator("provider")
     @classmethod
@@ -594,11 +817,12 @@ def load_config(
     vlm_provider = _resolve_vlm_provider(env_map, json_layer, db_layer, explicit_layer)
     provider_spec = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["custom"])
 
-    # 1. Start with provider-aware defaults for base_url / model
+    # 1. Start with provider-aware defaults for base_url / model / currency
     merged: dict[str, Any] = {
         "provider": provider,
         "base_url": provider_spec["base_url"],
         "model": provider_spec["model"],
+        "price_currency": str(provider_spec.get("currency") or "USD"),
     }
 
     # 2. Environment layer (fills in non-empty env values)
@@ -628,18 +852,19 @@ def load_config(
 
 def save_config_json(
     cfg: AppConfig,
-    path: str | Path = DEFAULT_CONFIG_PATH,
+    path: str | Path | None = None,
     *,
     include_api_key: bool = True,
 ) -> Path:
     """Atomically write configuration to JSON file (never leaves partial/corrupt files)."""
+    target_path = default_config_path() if path is None else Path(path)
     data = cfg.model_dump()
     data.pop("refresh_tm_cache", None)
     if not include_api_key:
         data["api_key"] = ""
         data["vlm_api_key"] = ""
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    return write_text_atomic(path, payload)
+    return write_text_atomic(target_path, payload)
 
 
 def save_config_db(

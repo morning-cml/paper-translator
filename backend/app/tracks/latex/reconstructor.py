@@ -14,7 +14,7 @@ from bisect import bisect_right
 
 from pydantic import BaseModel, Field
 
-from app.ir.enums import SpanKind
+from app.ir.enums import BlockType, SpanKind
 from app.ir.models import BlockNode, InlineSpan
 
 from .loader import strip_latex_comments
@@ -44,6 +44,15 @@ _TABLE_NOALIGN_CMD_RE = re.compile(
 _BEGIN_DOC_RE = re.compile(r"\\begin\s*\{\s*document\s*\}")
 _TRAILING_CTRL_WORD_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[A-Za-z]+$")
 _FOOTNOTE_CMD_RE = re.compile(r"\\(?:footnote|footnotetext)\b")
+_FITBOX_ELIGIBLE_TABULAR_RE = re.compile(
+    r"^\\begin\s*\{\s*(tabular\*?|tabularx|tabulary)\s*\}"
+)
+_ALREADY_BOX_WRAPPED_RE = re.compile(
+    r"(?:\\(?:resizebox\*?|scalebox|adjustbox|ptFitBox|makebox|sbox|savebox|parbox)"
+    r"(?:\s*\[[^\]]*\])?(?:\s*\{[^{}]*\})*\s*\{|"
+    r"\\begin\s*\{\s*adjustbox\s*\}(?:\s*\{[^{}]*\})?)\s*$"
+)
+_UNSAFE_SBOX_CONTENT_RE = re.compile(r"\\(?:verb\*?|footnote|footnotetext)\b")
 
 _ALREADY_ESCAPED_SPECIALS: frozenset[str] = frozenset({"%", "&", "_", "#", "$", "{", "}"})
 
@@ -549,6 +558,84 @@ def _map_orig_offset_in_segments(
     return fallback_len
 
 
+def _should_wrap_table_with_fitbox(
+    pb: LatexBlockBinding,
+    *,
+    orig_text: str,
+    table_text: str,
+    all_table_pbs: list[LatexBlockBinding],
+    min_char_start: int = 0,
+    fallback_set: set[str],
+) -> bool:
+    """Return True if a top-level body tabular should be guarded with ``\\ptFitBox{...}``."""
+    if pb.is_in_preamble or pb.char_start < min_char_start or pb.block_id in fallback_set:
+        return False
+    if not _FITBOX_ELIGIBLE_TABULAR_RE.match(table_text.lstrip()):
+        return False
+    # Never wrap nested tabulars inside another tabular container
+    for other in all_table_pbs:
+        if other is not pb and other.char_start <= pb.char_start and pb.char_end <= other.char_end:
+            return False
+    # Skip if author already wrapped this tabular in \resizebox / \scalebox / \adjustbox / etc.
+    prefix_slice = orig_text[max(0, pb.char_start - 180) : pb.char_start]
+    prefix_ctx = strip_latex_comments(prefix_slice).rstrip()
+    if _ALREADY_BOX_WRAPPED_RE.search(prefix_ctx):
+        return False
+    if prefix_ctx.endswith(("&", r"\\")):
+        return False
+    # \sbox forbids \verb and traps \footnote inside the savebox
+    if _UNSAFE_SBOX_CONTENT_RE.search(strip_latex_comments(table_text)):
+        return False
+    return has_balanced_braces(table_text)
+
+
+def _apply_fitbox_wrappers(
+    rebuilt_text: str,
+    placed_offsets: list[tuple[LatexBlockBinding, int, int, bool]],
+    wrapper_ranges: list[tuple[int, int]],
+) -> tuple[str, list[tuple[LatexBlockBinding, int, int, bool]]]:
+    """Insert ``\\ptFitBox{...}`` around disjoint ranges while preserving exact offsets."""
+    if not wrapper_ranges:
+        return rebuilt_text, placed_offsets
+    ordered = sorted(wrapper_ranges, key=lambda r: r[0])
+    disjoint: list[tuple[int, int]] = []
+    last_end = -1
+    for ws, we in ordered:
+        if ws >= last_end and we > ws:
+            disjoint.append((ws, we))
+            last_end = we
+    if not disjoint:
+        return rebuilt_text, placed_offsets
+
+    open_tok = r"\ptFitBox{"
+    close_tok = "}"
+    out_parts: list[str] = []
+    pos = 0
+    for ws, we in disjoint:
+        out_parts.append(rebuilt_text[pos:ws])
+        out_parts.append(open_tok)
+        out_parts.append(rebuilt_text[ws:we])
+        out_parts.append(close_tok)
+        pos = we
+    out_parts.append(rebuilt_text[pos:])
+    new_text = "".join(out_parts)
+
+    def _shift(off: int) -> int:
+        delta = 0
+        for ws, we in disjoint:
+            if off > ws:
+                delta += len(open_tok)
+            if off >= we:
+                delta += len(close_tok)
+        return off + delta
+
+    updated_offsets = [
+        (b, _shift(ns), _shift(ne), uf)
+        for b, ns, ne, uf in placed_offsets
+    ]
+    return new_text, updated_offsets
+
+
 def reconstruct_latex_project(
     parsed: ParsedLatexDocument,
     *,
@@ -707,6 +794,21 @@ def reconstruct_latex_project(
 
         # Map protected container blocks (equations, tables, code) to their new char ranges too
         rebuilt_len = len(rebuilt_text)
+        table_pbs = [
+            pb
+            for pb in protected_bindings
+            if (
+                block_map.get(pb.block_id) is not None
+                and block_map[pb.block_id].block_type == BlockType.TABLE
+            )
+        ]
+        min_body_start = 0
+        if rel_path == parsed.project.main_tex:
+            m_bdoc = _BEGIN_DOC_RE.search(strip_latex_comments(orig_text))
+            if m_bdoc is not None:
+                min_body_start = m_bdoc.end()
+
+        fitbox_ranges: list[tuple[int, int]] = []
         for pb in protected_bindings:
             p_start = _map_orig_offset_in_segments(pb.char_start, offset_segments, rebuilt_len)
             p_end = max(
@@ -714,6 +816,21 @@ def reconstruct_latex_project(
                 _map_orig_offset_in_segments(pb.char_end, offset_segments, rebuilt_len),
             )
             placed_offsets.append((pb, p_start, p_end, False))
+            if pb in table_pbs and _should_wrap_table_with_fitbox(
+                pb,
+                orig_text=orig_text,
+                table_text=rebuilt_text[p_start:p_end],
+                all_table_pbs=table_pbs,
+                min_char_start=min_body_start,
+                fallback_set=fallback_set,
+            ):
+                fitbox_ranges.append((p_start, p_end))
+
+        if fitbox_ranges:
+            rebuilt_text, placed_offsets = _apply_fitbox_wrappers(
+                rebuilt_text, placed_offsets, fitbox_ranges
+            )
+            reconstructed_files[rel_path] = rebuilt_text
 
         # Record pre-preamble spans for non-main files right away
         if rel_path != parsed.project.main_tex:

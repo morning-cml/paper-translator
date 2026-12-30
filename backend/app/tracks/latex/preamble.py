@@ -141,7 +141,9 @@ _PDFTEX_ONLY_PKGS: frozenset[str] = frozenset(
     {"cmap", "mmap", "CJKutf8", "CJK", "fontenc", "inputenc"}
 )
 _PX_DIMEN_RE = re.compile(
-    r"(?:width|height|totalheight)\s*=\s*\d+(?:\.\d+)?\s*px\b",
+    r"(?:(?:width|height|totalheight|depth|trim|left|right|top|bottom)\s*=\s*"
+    r"|\\(?:vspace|hspace|vskip|hskip|kern|raisebox|setlength|addtolength)\*?\s*(?:\{[^}]*\}\s*)?\{?\s*)"
+    r"[+-]?\d+(?:\.\d+)?\s*px\b",
     re.IGNORECASE,
 )
 
@@ -481,6 +483,7 @@ def inject_multilang_preamble(
     engine: str | None = None,
     bilingual: bool = False,
     prefer_ctex: bool = False,
+    cjk_density_compensation: bool = True,
     project_texts: Iterable[str] | None = None,
 ) -> PreambleInjectionResult:
     """Inject Unicode/CJK/European typesetting packages and optional bilingual macros.
@@ -689,6 +692,55 @@ def inject_multilang_preamble(
             snippet_lines.append(r"\usepackage{polyglossia}")
             snippet_lines.append(rf"\setotherlanguage{{{poly_lang}}}")
             injected_pkgs.append("polyglossia")
+
+    # Gentle CJK reading-density compensation for non-bilingual non-CJK -> CJK builds:
+    # Chinese/Japanese/Korean prose packs ~25-35% more meaning per line than English, which both
+    # makes dense English \baselineskip feel cramped and causes translated pages to drift ahead
+    # of the original PDF. Applying a conservative 1.14 line spread (only when the class/template
+    # leaves \baselinestretch at standard ~1.0) improves CJK legibility and narrows page drift
+    # without widening tables or breaking float placement.
+    if (
+        cjk_density_compensation
+        and not bilingual
+        and tgt in {"zh", "ja", "ko"}
+        and src not in {"zh", "ja", "ko"}
+    ):
+        snippet_lines.extend(
+            [
+                r"\makeatletter",
+                r"\AtBeginDocument{%",
+                r"  \ifx\baselinestretch\@empty",
+                r"    \linespread{1.14}\selectfont",
+                r"  \else",
+                r"    \ifdim\baselinestretch\p@<1.06\p@",
+                r"      \linespread{1.14}\selectfont",
+                r"    \fi",
+                r"  \fi",
+                r"}",
+                r"\makeatother",
+            ]
+        )
+        injected_pkgs.append("pt-cjk-density-spread")
+
+    # Safe automatic overflow guard for translated/bilingual tables:
+    # renders at 100% native size when the table fits within \linewidth, and smoothly scales
+    # down ONLY when wider than \linewidth so tables never smash into adjacent columns/margins.
+    snippet_lines.extend(
+        [
+            r"\makeatletter",
+            r"\@ifpackageloaded{graphicx}{}{\@ifpackageloaded{graphics}{}{\RequirePackage{graphicx}}}",
+            r"\@ifundefined{pt@fitbox}{\newsavebox{\pt@fitbox}}{}",
+            r"\providecommand{\ptFitBox}[1]{%",
+            r"  \sbox{\pt@fitbox}{#1}%",
+            r"  \ifdim\wd\pt@fitbox>\dimexpr\linewidth+0.5pt\relax",
+            r"    \resizebox{\linewidth}{!}{\usebox{\pt@fitbox}}%",
+            r"  \else",
+            r"    \usebox{\pt@fitbox}%",
+            r"  \fi",
+            r"}",
+            r"\makeatother",
+        ]
+    )
 
     if bilingual:
         snippet_lines.extend(

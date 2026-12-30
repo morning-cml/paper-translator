@@ -7,7 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.tracks.pdf.renderer import BilingualLayout
+from app.services.workspace import JobBilingualLayout
+from app.tracks.latex.loader import parse_arxiv_id
 
 
 class ArxivSubmitRequest(BaseModel):
@@ -17,7 +18,7 @@ class ArxivSubmitRequest(BaseModel):
     domain: str = "auto"
     pause_for_glossary_review: bool = False
     enable_critic: bool = False
-    bilingual_layout: BilingualLayout = "side_by_side"
+    bilingual_layout: JobBilingualLayout = "side_by_side"
     output_mode: str = "dual_pdf"
     main_tex: str | None = None
     title: str | None = None
@@ -32,7 +33,7 @@ class LocalPathSubmitRequest(BaseModel):
     domain: str = "auto"
     pause_for_glossary_review: bool = False
     enable_critic: bool = False
-    bilingual_layout: BilingualLayout = "side_by_side"
+    bilingual_layout: JobBilingualLayout = "side_by_side"
     output_mode: str = "dual_pdf"
     enable_yolo: bool = True
     enable_ocr: bool = True
@@ -73,7 +74,7 @@ class ExportArtifactRequest(BaseModel):
 
 class BuildArtifactRequest(BaseModel):
     artifact_kind: Literal["bilingual_pdf", "bilingual_reflow_pdf", "bilingual_html"]
-    bilingual_layout: BilingualLayout | None = None
+    bilingual_layout: JobBilingualLayout | None = None
 
 
 class RevealArtifactRequest(BaseModel):
@@ -146,7 +147,9 @@ class ConfigUpdateRequest(BaseModel):
     verify_ssl: bool | None = None
     price_per_million_input: float | None = Field(default=None, ge=0.0)
     price_per_million_output: float | None = Field(default=None, ge=0.0)
+    price_per_million_cached_input: float | None = Field(default=None, ge=0.0)
     price_currency: str | None = None
+    price_manual_override: bool | None = None
 
 
 class TokenExchangeRequest(BaseModel):
@@ -162,6 +165,73 @@ def _safe_file_exists(raw_path: Any) -> bool:
         return False
 
 
+_LOCAL_FILE_SUFFIXES: tuple[str, ...] = (
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tex.gz",
+    ".pdf",
+    ".tex",
+    ".tgz",
+    ".gz",
+    ".zip",
+    ".tar",
+    ".docx",
+    ".pptx",
+    ".epub",
+    ".markdown",
+    ".md",
+    ".html",
+    ".htm",
+    ".srt",
+)
+
+
+def _resolve_arxiv_id(*candidates: Any, allow_file_suffix: bool = True) -> str | None:
+    for raw in candidates:
+        if not raw:
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        if not allow_file_suffix:
+            low = s.lower()
+            if not low.startswith(("http://", "https://", "arxiv:")) and any(
+                low.endswith(suf) for suf in _LOCAL_FILE_SUFFIXES
+            ):
+                continue
+        try:
+            return parse_arxiv_id(s)
+        except ValueError:
+            continue
+    return None
+
+
+def _is_truncated_or_broken_title(
+    title: str,
+    arxiv_id: str | None,
+    source_name: str | None = None,
+) -> bool:
+    cleaned = " ".join((title or "").split()).strip()
+    if not cleaned:
+        return True
+    ref_id = arxiv_id
+    if not ref_id and source_name:
+        ref_id = _resolve_arxiv_id(source_name, allow_file_suffix=True)
+    if not ref_id:
+        return False
+    bare = cleaned[6:].strip() if cleaned.lower().startswith("arxiv:") else cleaned
+    if bare == ref_id:
+        return False
+    if bare.isdigit() and len(bare) <= 4:
+        return True
+    return (
+        ref_id.startswith(f"{bare}.")
+        or ref_id.startswith(f"{bare}/")
+        or ("/" in ref_id and bare == ref_id.split("/", 1)[1])
+    )
+
+
 def serialize_job_bundle(
     job: Any,
     manifest: Any | None,
@@ -172,10 +242,37 @@ def serialize_job_bundle(
     artifacts: dict[str, Any] = {}
     if manifest is not None:
         m = manifest.model_dump(mode="json")
+        arxiv_id = _resolve_arxiv_id(m.get("arxiv_ref"), allow_file_suffix=True) or (
+            _resolve_arxiv_id(
+                m.get("source_name"),
+                m.get("source_path"),
+                data.get("source_path"),
+                allow_file_suffix=False,
+            )
+        )
+        source_name = str(m.get("source_name") or "").strip()
+        if arxiv_id:
+            display_identifier = f"arXiv:{arxiv_id}"
+        elif source_name:
+            display_identifier = source_name
+        elif m.get("source_path"):
+            display_identifier = Path(str(m["source_path"])).name or str(m["source_path"])
+        else:
+            display_identifier = str(job.job_id)
+
+        raw_title = str(m.get("title") or "").strip()
+        safe_title = (
+            display_identifier
+            if _is_truncated_or_broken_title(raw_title, arxiv_id, source_name)
+            else raw_title
+        )
+
         data["track"] = m["track"]
-        data["title"] = m["title"]
-        data["source_name"] = m["source_name"]
-        data["arxiv_ref"] = m["arxiv_ref"]
+        data["title"] = safe_title
+        data["source_name"] = source_name or (arxiv_id or display_identifier)
+        data["arxiv_ref"] = arxiv_id or m["arxiv_ref"]
+        data["arxiv_id"] = arxiv_id
+        data["display_identifier"] = display_identifier
         data["bilingual_layout"] = m["bilingual_layout"]
         data["output_mode"] = m["output_mode"]
         data["pause_for_glossary_review"] = m["pause_for_glossary_review"]
@@ -216,7 +313,7 @@ def serialize_job_bundle(
                 if track == "pdf":
                     buildable = is_completed and has_orig_pdf and has_tr_pdf
                 elif track == "latex":
-                    buildable = is_completed and has_ir
+                    buildable = is_completed and (has_ir or (has_orig_pdf and has_tr_pdf))
                 else:
                     buildable = False
             else:
@@ -233,6 +330,18 @@ def serialize_job_bundle(
                 "buildable": buildable,
                 "url": url,
             }
+    else:
+        arxiv_id = _resolve_arxiv_id(data.get("source_path"), allow_file_suffix=False)
+        raw_src = str(data.get("source_path") or "").strip()
+        display_identifier = (
+            f"arXiv:{arxiv_id}"
+            if arxiv_id
+            else (Path(raw_src).name if raw_src else str(job.job_id))
+        )
+        data["arxiv_id"] = arxiv_id
+        data["display_identifier"] = display_identifier
+        data.setdefault("title", display_identifier)
+        data.setdefault("source_name", arxiv_id or display_identifier)
     data["artifacts"] = artifacts
     if usage_summary is not None:
         data["usage_summary"] = usage_summary.model_dump(mode="json")

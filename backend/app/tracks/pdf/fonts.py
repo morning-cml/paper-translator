@@ -25,11 +25,12 @@ from fontTools.ttLib import TTFont
 from app.config import discover_legacy_repo_root
 from app.ir.models import TextStyle
 from app.languages import normalize_lang_code
+from app.runtime_paths import default_font_cache_dir, default_font_dir
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
-DEFAULT_LOCAL_FONT_DIR = _REPO_ROOT / "data" / "fonts"
-DEFAULT_FONT_CACHE_DIR = _REPO_ROOT / "data" / "font_cache"
+DEFAULT_LOCAL_FONT_DIR = default_font_dir()
+DEFAULT_FONT_CACHE_DIR = default_font_cache_dir()
 WINDOWS_FONT_DIR = Path(os.environ.get("WINDIR") or r"C:\Windows") / "Fonts"
+_UNSET: object = object()
 
 
 def discover_legacy_font_dir() -> Path | None:
@@ -289,9 +290,11 @@ class FontFallbackEngine:
         self,
         *,
         extra_font_dirs: list[Path] | None = None,
-        cache_dir: Path | None = DEFAULT_FONT_CACHE_DIR,
+        cache_dir: Path | None = _UNSET,  # type: ignore[assignment]
     ) -> None:
-        self._cache_dir = cache_dir
+        self._cache_dir: Path | None = (
+            default_font_cache_dir() if cache_dir is _UNSET else cache_dir
+        )
         self._faces: dict[str, StaticFontFace] = {}
         self._units_cache: dict[tuple[str, str], int] = {}
         self._lock = threading.RLock()
@@ -334,8 +337,9 @@ class FontFallbackEngine:
         env_dirs = [Path(env_font_dir_raw)] if env_font_dir_raw else []
         legacy_dir = discover_legacy_font_dir()
         legacy_dirs = [legacy_dir] if legacy_dir is not None else []
-        cjk_dirs = [*extra_dirs, *env_dirs, DEFAULT_LOCAL_FONT_DIR, *legacy_dirs, WINDOWS_FONT_DIR]
-        win_dirs = [*extra_dirs, *env_dirs, DEFAULT_LOCAL_FONT_DIR, WINDOWS_FONT_DIR, *legacy_dirs]
+        local_font_dir = default_font_dir()
+        cjk_dirs = [*extra_dirs, *env_dirs, local_font_dir, *legacy_dirs, WINDOWS_FONT_DIR]
+        win_dirs = [*extra_dirs, *env_dirs, local_font_dir, WINDOWS_FONT_DIR, *legacy_dirs]
 
         # Chinese (Simplified) — prefers static Noto Serif/Sans from read-only legacy assets
         self._register_if_found(
@@ -731,14 +735,17 @@ class FontFallbackEngine:
 
 
 _GLOBAL_FONT_ENGINE: FontFallbackEngine | None = None
+_GLOBAL_FONT_ENGINE_KEY: tuple[Path, Path] | None = None
 _GLOBAL_FONT_LOCK = threading.Lock()
 
 
 def get_default_font_engine() -> FontFallbackEngine:
-    """Return process-wide cached `FontFallbackEngine` instance."""
-    global _GLOBAL_FONT_ENGINE
-    if _GLOBAL_FONT_ENGINE is None:
+    """Return process-wide cached `FontFallbackEngine` keyed by current runtime font paths."""
+    global _GLOBAL_FONT_ENGINE, _GLOBAL_FONT_ENGINE_KEY
+    key = (default_font_dir(), default_font_cache_dir())
+    if _GLOBAL_FONT_ENGINE is None or key != _GLOBAL_FONT_ENGINE_KEY:
         with _GLOBAL_FONT_LOCK:
-            if _GLOBAL_FONT_ENGINE is None:
+            if _GLOBAL_FONT_ENGINE is None or key != _GLOBAL_FONT_ENGINE_KEY:
                 _GLOBAL_FONT_ENGINE = FontFallbackEngine()
+                _GLOBAL_FONT_ENGINE_KEY = key
     return _GLOBAL_FONT_ENGINE

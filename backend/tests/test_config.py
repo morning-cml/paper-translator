@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from app.config import AppConfig, load_config, save_config_db, save_config_json
+from app.config import (
+    DEEPSEEK_LOCKED_MODEL,
+    PROVIDER_DEFAULTS,
+    AppConfig,
+    load_config,
+    resolve_deepseek_flash_pricing,
+    save_config_db,
+    save_config_json,
+)
 from app.db.database import WorkbenchDB
 
 
@@ -17,6 +26,7 @@ def test_empty_persisted_json_values_never_overwrite_env_vars(tmp_path: Path) ->
     cfg_file.write_text(
         json.dumps(
             {
+                "provider": "openai",
                 "api_key": "",
                 "base_url": "   ",
                 "model": "",
@@ -28,15 +38,16 @@ def test_empty_persisted_json_values_never_overwrite_env_vars(tmp_path: Path) ->
         encoding="utf-8",
     )
     env = {
-        "DEEPSEEK_API_KEY": "sk-from-env-secret",
-        "DEEPSEEK_MODEL": "deepseek-reasoner",
-        "DEEPSEEK_BASE_URL": "https://env.deepseek.example/v1",
+        "OPENAI_API_KEY": "sk-from-env-secret",
+        "OPENAI_MODEL": "gpt-4.1",
+        "OPENAI_BASE_URL": "https://env.openai.example/v1",
     }
 
     cfg = load_config(config_path=cfg_file, env=env)
+    assert cfg.provider == "openai"
     assert cfg.api_key == "sk-from-env-secret"
-    assert cfg.model == "deepseek-reasoner"
-    assert cfg.base_url == "https://env.deepseek.example/v1"
+    assert cfg.model == "gpt-4.1"
+    assert cfg.base_url == "https://env.openai.example/v1"
     # Valid falsy non-string values (0.0, False) MUST still override defaults
     assert cfg.temperature == 0.0
     assert cfg.thinking is False
@@ -46,7 +57,14 @@ def test_empty_persisted_db_values_never_overwrite_json_or_env(tmp_path: Path) -
     """V1 regression #23 across DB + JSON + env layers."""
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text(
-        json.dumps({"api_key": "sk-json", "model": "deepseek-chat", "batch_size": 12}),
+        json.dumps(
+            {
+                "provider": "openai",
+                "api_key": "sk-json",
+                "model": "gpt-4o",
+                "batch_size": 12,
+            }
+        ),
         encoding="utf-8",
     )
     with WorkbenchDB(":memory:") as db:
@@ -61,12 +79,12 @@ def test_empty_persisted_db_values_never_overwrite_json_or_env(tmp_path: Path) -
         cfg = load_config(
             db=db,
             config_path=cfg_file,
-            env={"DEEPSEEK_API_KEY": "sk-env", "DEEPSEEK_BASE_URL": "https://env.api/v1"},
+            env={"OPENAI_API_KEY": "sk-env", "OPENAI_BASE_URL": "https://env.api/v1"},
         )
 
     assert cfg.api_key == "sk-json"
     assert cfg.base_url == "https://env.api/v1"
-    assert cfg.model == "deepseek-chat"
+    assert cfg.model == "gpt-4o"
     assert cfg.batch_size == 16
 
 
@@ -75,6 +93,7 @@ def test_layered_precedence_explicit_over_db_over_json_over_env(tmp_path: Path) 
     cfg_file.write_text(
         json.dumps(
             {
+                "provider": "openai",
                 "api_key": "sk-json",
                 "model": "model-json",
                 "base_url": "https://json.example/v1",
@@ -86,13 +105,13 @@ def test_layered_precedence_explicit_over_db_over_json_over_env(tmp_path: Path) 
     with WorkbenchDB(":memory:") as db:
         db.save_config_dict({"model": "model-db", "temperature": 0.4})
         cfg = load_config(
-            explicit={"model": "model-explicit", "proxy": ""},
+            explicit={"provider": "openai", "model": "model-explicit", "proxy": ""},
             db=db,
             config_path=cfg_file,
             env={
-                "DEEPSEEK_API_KEY": "sk-env",
-                "DEEPSEEK_MODEL": "model-env",
-                "DEEPSEEK_BASE_URL": "https://env.example/v1",
+                "OPENAI_API_KEY": "sk-env",
+                "OPENAI_MODEL": "model-env",
+                "OPENAI_BASE_URL": "https://env.example/v1",
             },
         )
 
@@ -225,3 +244,107 @@ def test_provider_switch_never_leaks_other_provider_key_or_endpoint(tmp_path: Pa
     assert switched.model == "gpt-4o-mini"
     assert switched.batch_size == 14
     assert switched.temperature == 0.35
+    # DeepSeek CNY pricing must NEVER bleed into OpenAI
+    assert switched.price_currency == "USD"
+    assert switched.price_per_million_input == 0.0
+    assert switched.price_per_million_output == 0.0
+
+
+def test_deepseek_model_locked_to_flash_and_migrates_legacy_chat(tmp_path: Path) -> None:
+    """DeepSeek is strictly locked to `deepseek-flash`; legacy `deepseek-chat` auto-migrates."""
+    assert PROVIDER_DEFAULTS["deepseek"]["model"] == DEEPSEEK_LOCKED_MODEL
+    assert PROVIDER_DEFAULTS["deepseek"]["locked_model"] is True
+    assert PROVIDER_DEFAULTS["deepseek"]["models"] == ["deepseek-flash"]
+    for prov_name, spec in PROVIDER_DEFAULTS.items():
+        assert "deepseek-chat" not in spec["models"]
+        if prov_name != "deepseek":
+            assert spec["locked_model"] is False
+            assert len(spec["models"]) >= 3
+
+    # Legacy config.json containing obsolete deepseek-chat & 0.0 USD prices auto-migrates
+    legacy_file = tmp_path / "legacy_config.json"
+    legacy_file.write_text(
+        json.dumps(
+            {
+                "provider": "deepseek",
+                "model": "deepseek-chat",
+                "api_key": "sk-legacy",
+                "price_per_million_input": 0.0,
+                "price_per_million_output": 0.0,
+                "price_currency": "USD",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(
+        config_path=legacy_file,
+        env={"DEEPSEEK_MODEL": "deepseek-pro"},
+        explicit={"model": "deepseek-reasoner"},
+    )
+    assert cfg.provider == "deepseek"
+    assert cfg.model == "deepseek-flash"
+    assert cfg.price_manual_override is False
+    assert cfg.price_currency == "CNY"
+    assert cfg.price_per_million_input in {1.0, 2.0}
+    assert cfg.price_per_million_output in {4.0, 8.0}
+    assert cfg.price_per_million_cached_input in {0.02, 0.04}
+
+
+def test_deepseek_dynamic_beijing_time_pricing_schedule_and_fallback() -> None:
+    """Verify exact Beijing-time (UTC+8) peak vs off-peak schedule and graceful fallback."""
+    bj = timezone(timedelta(hours=8))
+    # 2026-12-28 is Monday
+    off_peak_cases = [
+        datetime(2026, 12, 28, 0, 30, tzinfo=bj),  # Mon night
+        datetime(2026, 12, 28, 8, 59, tzinfo=bj),  # Just before morning peak
+        datetime(2026, 12, 28, 12, 0, tzinfo=bj),  # Lunch break start
+        datetime(2026, 12, 28, 13, 59, tzinfo=bj),  # Lunch break end
+        datetime(2026, 12, 28, 18, 0, tzinfo=bj),  # Evening off-peak start
+        datetime(2026, 12, 28, 11, 0, tzinfo=UTC),  # 19:00 UTC+8
+        datetime(2026, 12, 26, 10, 0, tzinfo=bj),  # Saturday morning -> off-peak
+        datetime(2026, 12, 27, 15, 30, tzinfo=bj),  # Sunday afternoon -> off-peak
+    ]
+    for dt in off_peak_cases:
+        snap = resolve_deepseek_flash_pricing(dt)
+        assert snap.period == "off_peak", f"Expected off_peak for {dt}"
+        assert snap.input_price == 1.0
+        assert snap.output_price == 4.0
+        assert snap.cached_input_price == 0.02
+        assert snap.currency == "CNY"
+        assert snap.concurrency_limit == 2500
+
+    peak_cases = [
+        datetime(2026, 12, 28, 9, 0, tzinfo=bj),  # Mon morning peak start
+        datetime(2026, 12, 28, 11, 59, tzinfo=bj),  # Mon morning peak end
+        datetime(2026, 12, 28, 14, 0, tzinfo=bj),  # Mon afternoon peak start
+        datetime(2026, 12, 28, 17, 59, tzinfo=bj),  # Mon afternoon peak end
+        datetime(2026, 12, 28, 2, 0, tzinfo=UTC),  # 10:00 UTC+8
+        datetime(2026, 12, 25, 15, 0, tzinfo=bj),  # Friday afternoon peak
+    ]
+    for dt in peak_cases:
+        snap = resolve_deepseek_flash_pricing(dt)
+        assert snap.period == "peak", f"Expected peak for {dt}"
+        assert snap.input_price == 2.0
+        assert snap.output_price == 8.0
+        assert snap.cached_input_price == 0.04
+        assert snap.currency == "CNY"
+
+    # Clock conversion error falls back gracefully to off-peak
+    fallback = resolve_deepseek_flash_pricing("not-a-datetime")  # type: ignore[arg-type]
+    assert fallback.period == "off_peak"
+    assert fallback.input_price == 1.0
+    assert fallback.output_price == 4.0
+    assert fallback.cached_input_price == 0.02
+
+    # Explicit manual override is honored on AppConfig
+    manual_cfg = AppConfig(
+        provider="deepseek",
+        price_manual_override=True,
+        price_per_million_input=1.75,
+        price_per_million_output=6.5,
+    )
+    eff_manual = manual_cfg.resolve_effective_pricing(datetime(2026, 12, 28, 10, 0, tzinfo=bj))
+    assert eff_manual["pricing_auto"] is False
+    assert eff_manual["price_per_million_input"] == 1.75
+    assert eff_manual["price_per_million_output"] == 6.5
+    assert eff_manual["price_currency"] == "CNY"

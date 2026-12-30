@@ -46,6 +46,7 @@ from .layout import (
     LayoutRegion,
     ReferenceStateMachine,
     ScannedPageOCR,
+    _find_vertical_gutters,
     clamp_visual_rect,
     detect_running_header_footer_fingerprints,
     is_header_or_footer_block,
@@ -1016,6 +1017,25 @@ def _group_lines_into_blocks(
             return line.bbox.x0, line.bbox.x1
         return vis_x0, vis_x1
 
+    # Detect page column gutters up-front so same-line merging can safely allow
+    # TeX 1em run-in heading/caption gaps (e.g. `Figure 1.  Title`, `\paragraph{...}`)
+    # without EVER bridging a real multi-column gutter (#8)!
+    column_splits = _find_vertical_gutters([ln.bbox for ln in lines], page_width=page_width)
+
+    def _crosses_gutter(left_x1: float, right_x0: float) -> bool:
+        return any((left_x1 <= s + 2.0 and right_x0 >= s - 2.0) for s in column_splits)
+
+    def _is_runin_prefix(line: _RawLine) -> bool:
+        txt = line.text.strip()
+        if not txt or len(txt) > 64:
+            return False
+        if _CAPTION_RE.match(txt):
+            return True
+        return bool(
+            txt.endswith((".", ":", "—", "–"))
+            and all(s.bold or s.italic for s in line.spans if s.text.strip())
+        )
+
     def _try_merge_pair(a: _RawLine, b: _RawLine) -> bool:
         """If `b` sits on the same baseline next to `a` (left or right), merge into `a`."""
         y_ov = min(a.bbox.y1, b.bbox.y1) - max(a.bbox.y0, b.bbox.y0)
@@ -1023,14 +1043,22 @@ def _group_lines_into_blocks(
         if y_ov / min_h < 0.45:
             return False
         fs = max(a.median_font_size, b.median_font_size)
-        # Strict intra-line span merge limit (<= 0.65*fs and <= 6.5pt) so narrow 9-12pt
-        # academic column gutters (#8) are NEVER bridged into full-width lines!
-        max_gap = min(fs * 0.65, 6.5)
+        base_max_gap = min(fs * 0.65, 6.5)
         ax0, ax1 = _visible_x_bounds(a)
         bx0, bx1 = _visible_x_bounds(b)
         gap_right = bx0 - ax1
         gap_left = ax0 - bx1
-        if -2.0 <= gap_right <= max_gap:
+        right_limit = (
+            min(fs * 1.45, 14.5)
+            if (_is_runin_prefix(a) and not _crosses_gutter(ax1, bx0))
+            else base_max_gap
+        )
+        left_limit = (
+            min(fs * 1.45, 14.5)
+            if (_is_runin_prefix(b) and not _crosses_gutter(bx1, ax0))
+            else base_max_gap
+        )
+        if -2.0 <= gap_right <= right_limit and not _crosses_gutter(ax1, bx0):
             if (
                 gap_right >= fs * 0.16
                 and not a.text.endswith(" ")
@@ -1063,7 +1091,7 @@ def _group_lines_into_blocks(
                 y1=max(a.bbox.y1, b.bbox.y1),
             )
             return True
-        if -2.0 <= gap_left <= max_gap:
+        if -2.0 <= gap_left <= left_limit and not _crosses_gutter(bx1, ax0):
             prefix_spans = list(b.spans)
             if (
                 gap_left >= fs * 0.16
@@ -1284,10 +1312,16 @@ def _group_lines_into_blocks(
                 and v_gap >= fs_max * 0.15
             ):
                 new_para = True
-            # Bold heading transition to regular body text
+            # Bold heading transition to regular body text (never split a Figure/Table caption
+            # whose bold headline lead-in is followed by regular continuation sentences!)
             prev_all_bold = all(s.bold for s in prev.spans if s.text.strip())
             cur_all_bold = all(s.bold for s in ln.spans if s.text.strip())
-            if prev_all_bold != cur_all_bold and len(cur_lines) <= 2 and len(prev_text) < 100:
+            if (
+                prev_all_bold != cur_all_bold
+                and len(cur_lines) <= 2
+                and len(prev_text) < 100
+                and not _CAPTION_RE.match(cur_lines[0].text.strip())
+            ):
                 new_para = True
 
         if new_para:
@@ -1300,6 +1334,86 @@ def _group_lines_into_blocks(
             cur_lines.append(ln)
 
     _flush_block()
+
+    # Defensive safeguard: coalesce any two blocks on the same page whose bboxes still
+    # strongly overlap (e.g. split first-line caption/run-in fragment trapped inside its
+    # continuation block's bbox) so Track B never double-renders text on top of itself!
+    if len(blocks) >= 2:
+        coalesced: list[_RawBlock] = []
+        for blk in blocks:
+            merged_into_existing = False
+            for target in coalesced:
+                if target.column_index != blk.column_index and not (
+                    target.bbox.width > page_width * 0.55 or blk.bbox.width > page_width * 0.55
+                ):
+                    continue
+                ix = min(target.bbox.x1, blk.bbox.x1) - max(target.bbox.x0, blk.bbox.x0)
+                iy = min(target.bbox.y1, blk.bbox.y1) - max(target.bbox.y0, blk.bbox.y0)
+                if ix <= 2.0 or iy <= 2.0:
+                    continue
+                inter = ix * iy
+                min_a = max(min(target.bbox.area, blk.bbox.area), 1.0)
+                if inter / min_a >= 0.45:
+                    comb_lines = list(target.lines) + list(blk.lines)
+                    comb_lines.sort(key=lambda ln: (round(ln.bbox.y0, 1), round(ln.bbox.x0, 1)))
+                    # Merge same-baseline fragments inside the coalesced block
+                    dedup_lines: list[_RawLine] = []
+                    for cl in comb_lines:
+                        if dedup_lines:
+                            prev_l = dedup_lines[-1]
+                            y_ov = min(prev_l.bbox.y1, cl.bbox.y1) - max(
+                                prev_l.bbox.y0, cl.bbox.y0
+                            )
+                            mh = max(min(prev_l.bbox.height, cl.bbox.height), 1.0)
+                            if y_ov / mh >= 0.45 and cl.bbox.x0 >= prev_l.bbox.x0 - 2.0:
+                                if (
+                                    cl.bbox.x0 - prev_l.bbox.x1 >= 1.5
+                                    and not prev_l.text.endswith(" ")
+                                    and not cl.text.startswith(" ")
+                                ):
+                                    ref_sp = prev_l.spans[-1]
+                                    prev_l.spans.append(
+                                        _RawSpan(
+                                            text=" ",
+                                            bbox=BBox(
+                                                x0=prev_l.bbox.x1,
+                                                y0=prev_l.bbox.y0,
+                                                x1=max(prev_l.bbox.x1, cl.bbox.x0),
+                                                y1=prev_l.bbox.y1,
+                                            ),
+                                            font_name=ref_sp.font_name,
+                                            font_size=ref_sp.font_size,
+                                            flags=ref_sp.flags,
+                                            color=ref_sp.color,
+                                            bold=ref_sp.bold,
+                                            italic=ref_sp.italic,
+                                            monospace=ref_sp.monospace,
+                                        )
+                                    )
+                                prev_l.spans.extend(cl.spans)
+                                prev_l.bbox = BBox(
+                                    x0=min(prev_l.bbox.x0, cl.bbox.x0),
+                                    y0=min(prev_l.bbox.y0, cl.bbox.y0),
+                                    x1=max(prev_l.bbox.x1, cl.bbox.x1),
+                                    y1=max(prev_l.bbox.y1, cl.bbox.y1),
+                                )
+                                continue
+                        dedup_lines.append(cl)
+                    target.lines = dedup_lines
+                    target.bbox = BBox(
+                        x0=min(target.bbox.x0, blk.bbox.x0),
+                        y0=min(target.bbox.y0, blk.bbox.y0),
+                        x1=max(target.bbox.x1, blk.bbox.x1),
+                        y1=max(target.bbox.y1, blk.bbox.y1),
+                    )
+                    if not target.yolo_label and blk.yolo_label:
+                        target.yolo_label = blk.yolo_label
+                    merged_into_existing = True
+                    break
+            if not merged_into_existing:
+                coalesced.append(blk)
+        blocks = coalesced
+
     return blocks
 
 
